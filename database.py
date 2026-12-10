@@ -59,29 +59,36 @@ ECO_POINTS_PER_ORDER = 10
 ECO_POINTS_PER_KG = 5
 
 SURPRISE_BOX_CATEGORY = "Сюрприз-бокс"
+from sqlalchemy.pool import NullPool
 
 
 def get_database_url() -> str:
     """Return normalized database URL from environment, defaulting to SQLite."""
     url = os.getenv("DATABASE_URL", "sqlite:///foodsave.db").strip()
     if url.startswith("postgres://"):
-        url = url.replace("postgres://", "postgresql://", 1)
+        url = url.replace("postgres://", "postgresql+psycopg2://", 1)
+    elif url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
+    elif url.startswith("postgresql+psycopg://"):
+        url = url.replace("postgresql+psycopg://", "postgresql+psycopg2://", 1)
     return url
 
 
 DATABASE_URL = get_database_url()
 _IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
-connect_args = (
-    {"check_same_thread": False}
-    if _IS_SQLITE
-    else {"prepare_threshold": None}
-)
-engine = create_engine(
-   DATABASE_URL,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-)
+if _IS_SQLITE:
+    engine = create_engine(
+        DATABASE_URL,
+        connect_args={"check_same_thread": False},
+    )
+else:
+    engine = create_engine(
+        DATABASE_URL,
+        poolclass=NullPool,
+        pool_pre_ping=True,
+    )
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
