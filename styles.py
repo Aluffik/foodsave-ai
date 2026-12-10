@@ -1,4 +1,9 @@
-"""Visual design system for FoodSave AI — Almaty Edition (CSS, HTML components, Plotly theme)."""
+"""Visual design system for FoodSave AI — Almaty Edition.
+
+Editorial / clean-commerce style: warm paper background, flat white cards with hairline
+borders, deep forest-green accent, terracotta for discounts, tabular figures for prices,
+real food photography instead of emoji placeholders.
+"""
 
 from __future__ import annotations
 
@@ -8,45 +13,100 @@ from typing import Any
 
 import streamlit as st
 
-PRIMARY = "#10B981"
-PRIMARY_DARK = "#059669"
-BLUE = "#3B82F6"
-AMBER = "#F59E0B"
-RED = "#EF4444"
-SLATE = "#0F172A"
-MUTED = "#64748B"
-BORDER = "#E2E8F0"
-CHART_COLORS = [PRIMARY, BLUE, AMBER, RED, "#8B5CF6", "#14B8A6"]
+# --------------------------------------------------------------------------------------
+# Palette
+# --------------------------------------------------------------------------------------
+BG = "#F7F6F2"
+CARD = "#FFFFFF"
+INK = "#18181B"
+MUTED = "#71717A"
+BORDER = "#E4E4E7"
+PRIMARY = "#1B4332"
+PRIMARY_HOVER = "#143326"
+SAGE = "#52796F"
+AMBER = "#D97706"
+RED = "#B91C1C"
+RED_BG = "#FEF2F2"
+CHART_COLORS = [PRIMARY, SAGE, AMBER, RED, "#A1A1AA"]
 
-ROLE_LABELS = {
-    "admin": ("🛡️ Администратор", "info"),
-    "shop": ("🏪 Партнёр", "success"),
-    "buyer": ("🛍️ Покупатель", "warning"),
-}
+# Backwards-compatible aliases used across the app.
+BLUE = SAGE
+SLATE = INK
 
+ROLE_LABELS = {"admin": ("Администратор", "neutral"), "shop": ("Партнёр", "success"), "buyer": ("Покупатель", "neutral")}
 STATUS_LABELS = {
-    "active": ("Активна", "warning"),
+    "active": ("Ожидает выдачи", "warning"),
     "completed": ("Выдан", "success"),
-    "cancelled": ("Отменена", "neutral"),
+    "cancelled": ("Отменён", "neutral"),
 }
-
 RISK_TONES = {"Высокий": "danger", "Средний": "warning", "Низкий": "success"}
 
-CATEGORY_VISUALS: dict[str, tuple[str, str]] = {
-    "Выпечка": ("🥐", "linear-gradient(135deg,#FDE68A 0%,#F59E0B 100%)"),
-    "Десерты": ("🍰", "linear-gradient(135deg,#FBCFE8 0%,#F472B6 100%)"),
-    "Молочка": ("🥛", "linear-gradient(135deg,#DBEAFE 0%,#60A5FA 100%)"),
-    "Овощи и фрукты": ("🥬", "linear-gradient(135deg,#BBF7D0 0%,#22C55E 100%)"),
-    "Овощи": ("🥬", "linear-gradient(135deg,#BBF7D0 0%,#22C55E 100%)"),
-    "Мясо": ("🥩", "linear-gradient(135deg,#FECACA 0%,#F87171 100%)"),
-    "Готовые блюда": ("🍲", "linear-gradient(135deg,#FED7AA 0%,#FB923C 100%)"),
-    "Фермерское": ("🍯", "linear-gradient(135deg,#FEF08A 0%,#EAB308 100%)"),
-    "Напитки": ("🥤", "linear-gradient(135deg,#CFFAFE 0%,#22D3EE 100%)"),
-    "Сюрприз-бокс": ("🎁", "linear-gradient(135deg,#A7F3D0 0%,#10B981 55%,#047857 100%)"),
+# --------------------------------------------------------------------------------------
+# Food photography (Unsplash, checked direct links)
+# --------------------------------------------------------------------------------------
+_UNSPLASH = "https://images.unsplash.com/{id}?auto=format&fit=crop&w=640&h=400&q=70"
+PHOTOS = {
+    "bakery": "photo-1608198093002-ad4e005484ec",  # assorted artisan bread
+    "croissant": "photo-1555507036-ab1f4038808a",
+    "bread": "photo-1549931319-a545dcf3bc73",
+    "dessert": "photo-1488477181946-6428a0291777",
+    "milk": "photo-1550583724-b2692b85b150",
+    "cheese": "photo-1486297678162-eb2a19b0a32d",
+    "vegetables": "photo-1579113800032-c38bd7635818",
+    "salad": "photo-1512621776951-a57141f2eefd",
+    "bowl": "photo-1546069901-ba9599a7e63c",
+    "dish": "photo-1504674900247-0877df9cc836",
+    "meat": "photo-1603048297172-c92544798d5a",
+    "drinks": "photo-1505252585461-04db1eb84625",
+    "farm": "photo-1500651230702-0e2d8a49d4ad",
+    "box": "photo-1588964895597-cfccd6e2dbf9",  # kraft grocery bag with bread and fruit
+    "box2": "photo-1543168256-418811576931",  # groceries unpacked from a bag
+    "box3": "photo-1584473457406-6240486418e9",  # cotton tote with vegetables
+    "box4": "photo-1517433670267-08bbd4be890f",  # bakery counter with paper bags
 }
-DEFAULT_VISUAL = ("🛒", "linear-gradient(135deg,#E2E8F0 0%,#94A3B8 100%)")
+CATEGORY_PHOTO = {
+    "Выпечка": "bakery",
+    "Десерты": "dessert",
+    "Молочка": "milk",
+    "Овощи и фрукты": "vegetables",
+    "Овощи": "vegetables",
+    "Мясо": "meat",
+    "Готовые блюда": "bowl",
+    "Фермерское": "farm",
+    "Напитки": "drinks",
+    "Сюрприз-бокс": "box",
+}
+# More specific photo when the product name says what it is.
+KEYWORD_PHOTO = [
+    ("круассан", "croissant"),
+    ("хлеб", "bread"),
+    ("багет", "bread"),
+    ("сыр", "cheese"),
+    ("молоко", "milk"),
+    ("салат", "salad"),
+    ("суп", "dish"),
+    ("плов", "dish"),
+    ("лагман", "dish"),
+]
 
 
+BOX_PHOTOS = ["box", "box2", "box3", "box4"]
+
+
+def photo_url(category: str, name: str = "", is_box: bool = False) -> str:
+    """Pick a food photo for a product: box → keyword in name → category → generic dish."""
+    if is_box:
+        # Stable per-name choice so different boxes do not all share one picture.
+        key = BOX_PHOTOS[sum(map(ord, name or "")) % len(BOX_PHOTOS)]
+    else:
+        lowered = (name or "").casefold()
+        key = next((k for word, k in KEYWORD_PHOTO if word in lowered), None) or CATEGORY_PHOTO.get(category, "dish")
+    return _UNSPLASH.format(id=PHOTOS[key])
+
+
+# --------------------------------------------------------------------------------------
+# Formatting
+# --------------------------------------------------------------------------------------
 def esc(value: Any) -> str:
     """HTML-escape any user-provided value before injecting it into markup."""
     return html.escape(str(value if value is not None else ""), quote=True)
@@ -64,7 +124,7 @@ def fmt_num(value: float | int | None, digits: int = 0) -> str:
 
 
 def pickup_until(working_hours: str | None) -> str:
-    """End of the pickup window from «19:00–21:30» → «21:30»."""
+    """End of the pickup window: «19:00–21:30» → «21:30»."""
     if not working_hours:
         return "конца дня"
     for sep in ("–", "—", "-"):
@@ -73,11 +133,9 @@ def pickup_until(working_hours: str | None) -> str:
     return working_hours.strip()
 
 
-def category_visual(category: str, is_box: bool = False) -> tuple[str, str]:
-    """Emoji and gradient for a product category banner."""
-    if is_box:
-        return CATEGORY_VISUALS["Сюрприз-бокс"]
-    return CATEGORY_VISUALS.get(category, DEFAULT_VISUAL)
+def short_code(display_code: str) -> str:
+    """«#FS-4829» → «FS-4829» for the ticket stub."""
+    return str(display_code or "").lstrip("#")
 
 
 # --------------------------------------------------------------------------------------
@@ -85,180 +143,181 @@ def category_visual(category: str, is_box: bool = False) -> tuple[str, str]:
 # --------------------------------------------------------------------------------------
 _CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap');
 
 :root {
-  --fs-primary: #10B981; --fs-primary-dark: #059669; --fs-text: #0F172A; --fs-muted: #64748B;
-  --fs-border: #E2E8F0; --fs-bg: #F8FAFC; --fs-shadow: 0 4px 20px rgba(15, 23, 42, 0.05);
-  --fs-shadow-hover: 0 12px 32px rgba(15, 23, 42, 0.10);
+  --bg:#F7F6F2; --card:#FFFFFF; --ink:#18181B; --muted:#71717A; --line:#E4E4E7;
+  --primary:#1B4332; --primary-hover:#143326; --red:#B91C1C; --red-bg:#FEF2F2;
+  --sans:'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono:'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
 }
-.stApp, .stApp button, .stApp input, .stApp textarea, .stApp label, .stApp p, .stApp li {
-  font-family: 'Inter', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+.stApp { background: var(--bg); }
+.stApp, .stApp button, .stApp input, .stApp textarea, .stApp label, .stApp p, .stApp li, .stApp td, .stApp th {
+  font-family: var(--sans);
 }
-.stApp h1, .stApp h2, .stApp h3, .stApp h4, .fs-display {
-  font-family: 'Plus Jakarta Sans', 'Inter', sans-serif; letter-spacing: -0.02em; color: var(--fs-text);
-}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4 { font-family: var(--sans); color: var(--ink); letter-spacing: -0.015em; font-weight: 700; }
+.num, .fs-price, .fs-kpi-value, .fs-code { font-variant-numeric: tabular-nums; }
 
-/* Hide Streamlit chrome, keep the sidebar toggle */
-#MainMenu, footer, [data-testid="stDecoration"], [data-testid="stAppDeployButton"],
-[data-testid="stMainMenu"] { display: none !important; visibility: hidden !important; }
-header[data-testid="stHeader"] { background: transparent; height: 2.75rem; }
-.block-container, [data-testid="stMainBlockContainer"] { padding-top: 1.6rem !important; padding-bottom: 3rem !important; max-width: 1280px; }
+/* Chrome: no Streamlit header bar, menu or footer */
+#MainMenu, footer, [data-testid="stDecoration"], [data-testid="stAppDeployButton"], [data-testid="stMainMenu"],
+[data-testid="stToolbarActions"], [data-testid="stStatusWidget"] { display: none !important; }
+header[data-testid="stHeader"] { background: transparent; height: 0; min-height: 0; }
+.block-container, [data-testid="stMainBlockContainer"] { padding-top: 1.5rem !important; padding-bottom: 3rem !important; max-width: 1240px; }
 
 /* Sidebar */
-section[data-testid="stSidebar"] { background: #FFFFFF; border-right: 1px solid var(--fs-border); }
-section[data-testid="stSidebar"] .block-container { padding-top: 1rem; }
-.fs-logo { display:flex; align-items:center; gap:12px; padding: 4px 0 6px 0; }
-.fs-logo-icon { width:44px; height:44px; border-radius:14px; display:flex; align-items:center; justify-content:center;
-  background: linear-gradient(135deg,#34D399,#059669); font-size:24px; box-shadow: 0 6px 16px rgba(16,185,129,.35); }
-.fs-logo-title { font-family:'Plus Jakarta Sans',sans-serif; font-weight:800; font-size:1.2rem; color:var(--fs-text); line-height:1.1; }
-.fs-logo-sub { font-size:.78rem; color:var(--fs-primary-dark); font-weight:600; letter-spacing:.06em; text-transform:uppercase; }
-.fs-user { background: var(--fs-bg); border:1px solid var(--fs-border); border-radius:14px; padding:12px 14px; margin: 6px 0 4px 0; }
-.fs-user-name { font-weight:700; color:var(--fs-text); font-size:.95rem; margin-bottom:6px; }
-.fs-user-meta { color:var(--fs-muted); font-size:.8rem; margin-top:6px; }
-section[data-testid="stSidebar"] [role="radiogroup"] label {
-  padding: 8px 12px; border-radius: 10px; width: 100%; transition: background .15s ease; margin-bottom: 2px;
-}
-section[data-testid="stSidebar"] [role="radiogroup"] label:hover { background: #ECFDF5; }
-section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background: #D1FAE5; font-weight: 600; }
+section[data-testid="stSidebar"] { background: var(--card); border-right: 1px solid var(--line); }
+section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] { height: 1rem; min-height: 1rem; padding: 0; }
+.fs-brand { padding: 4px 2px 14px 2px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+.fs-brand-name { font-weight: 800; font-size: 1.15rem; color: var(--ink); letter-spacing: -0.02em; }
+.fs-brand-name span { color: var(--primary); }
+.fs-brand-sub { font-size: .72rem; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; margin-top: 2px; }
+.fs-user { padding: 2px 2px 12px 2px; }
+.fs-user-name { font-weight: 700; color: var(--ink); font-size: .95rem; }
+.fs-user-meta { color: var(--muted); font-size: .8rem; margin-top: 2px; }
+.fs-nav-label { font-size: .7rem; font-weight: 600; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; margin: 6px 2px 4px 2px; }
+section[data-testid="stSidebar"] [role="radiogroup"] { gap: 2px; }
+section[data-testid="stSidebar"] [role="radiogroup"] label { width: 100%; padding: 7px 10px; border-radius: 6px; margin: 0; border-left: 2px solid transparent; }
+section[data-testid="stSidebar"] [role="radiogroup"] label > div > div:first-child:not([data-testid]) { display: none; }
+section[data-testid="stSidebar"] [role="radiogroup"] label p { font-size: .9rem; color: #3F3F46; }
+section[data-testid="stSidebar"] [role="radiogroup"] label:hover { background: #F4F4F5; }
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background: #EEF2EF; border-left-color: var(--primary); }
+section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p { color: var(--primary); font-weight: 600; }
 
 /* Buttons */
 .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button, .stLinkButton > a {
-  border-radius: 10px !important; font-weight: 600 !important; transition: all .18s ease !important;
+  border-radius: 8px !important; font-weight: 600 !important; box-shadow: none !important; transition: background-color .15s ease, border-color .15s ease !important;
 }
 .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {
-  background: #10B981 !important; border: 1px solid #10B981 !important; color: #fff !important;
-  box-shadow: 0 4px 14px rgba(16,185,129,.28);
+  background: var(--primary) !important; border: 1px solid var(--primary) !important; color: #fff !important;
 }
-.stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {
-  background: #059669 !important; border-color: #059669 !important; transform: translateY(-1px);
-  box-shadow: 0 8px 20px rgba(5,150,105,.32);
+.stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover, .stDownloadButton > button[kind="primary"]:hover {
+  background: var(--primary-hover) !important; border-color: var(--primary-hover) !important;
 }
-.stButton > button[kind="secondary"]:hover, .stLinkButton > a:hover { border-color:#10B981 !important; color:#059669 !important; transform: translateY(-1px); }
+.stButton > button[kind="secondary"], .stLinkButton > a, .stDownloadButton > button[kind="secondary"], .stFormSubmitButton > button[kind="secondary"] {
+  background: #fff !important; border: 1px solid var(--line) !important; color: var(--ink) !important;
+}
+.stButton > button[kind="secondary"]:hover, .stLinkButton > a:hover, .stDownloadButton > button[kind="secondary"]:hover { border-color: #A1A1AA !important; }
 
-/* Native metrics → cards */
-div[data-testid="stMetric"] { background:#fff; border:1px solid var(--fs-border); border-radius:16px; padding:16px 18px; box-shadow: var(--fs-shadow); }
+/* Flat surfaces */
+[data-testid="stForm"] { background: var(--card); border: 1px solid var(--line) !important; border-radius: 10px; box-shadow: none; }
+[data-testid="stExpander"] details { background: var(--card); border: 1px solid var(--line) !important; border-radius: 10px !important; }
+[data-testid="stDataFrame"] { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--card); }
+div[data-testid="stMetric"] { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+[data-testid="stAlert"] { border-radius: 10px; }
+.stTabs [data-baseweb="tab"] { font-weight: 600; }
 
-/* Hero */
-.fs-hero { position:relative; overflow:hidden; border-radius:20px; padding:26px 30px; margin-bottom:22px; color:#fff;
-  background: radial-gradient(circle at 85% 20%, rgba(255,255,255,.18) 0, transparent 40%), linear-gradient(135deg,#059669 0%,#10B981 55%,#34D399 100%);
-  box-shadow: 0 10px 30px rgba(16,185,129,.25); }
-.fs-hero h1 { color:#fff !important; margin:0; font-size:1.75rem; font-weight:800; padding:0; }
-.fs-hero p { margin:6px 0 0 0; opacity:.92; font-size:.98rem; color:#fff; }
-.fs-hero .fs-hero-chip { display:inline-block; margin-top:12px; margin-right:6px; padding:4px 12px; border-radius:999px; background:rgba(255,255,255,.18);
-  font-size:.8rem; font-weight:600; backdrop-filter: blur(4px); }
-.fs-hero-emoji { position:absolute; right:28px; top:50%; transform:translateY(-50%); font-size:72px; opacity:.9; }
+/* Page header */
+.fs-page { margin: 0 0 22px 0; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.fs-eyebrow { font-size: .72rem; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.fs-page h1 { font-size: 1.9rem; margin: 4px 0 0 0; padding: 0; line-height: 1.15; }
+.fs-page p { color: var(--muted); margin: 6px 0 0 0; font-size: .95rem; max-width: 760px; }
+.fs-page-meta { margin-top: 10px; font-size: .82rem; color: #3F3F46; }
+.fs-page-meta span + span::before { content: "·"; color: #A1A1AA; margin: 0 8px; }
+
+/* Section header */
+.fs-section { margin: 26px 0 12px 0; }
+.fs-section h3 { font-size: 1.12rem !important; margin: 0 !important; padding: 0 !important; }
+.fs-section p { color: var(--muted); font-size: .86rem; margin: 3px 0 0 0; }
 
 /* Generic card */
-.fs-card { background:#fff; border:1px solid var(--fs-border); border-radius:16px; box-shadow: var(--fs-shadow);
-  transition: transform .2s ease, box-shadow .2s ease; }
-.fs-card:hover { transform: translateY(-3px); box-shadow: var(--fs-shadow-hover); }
+.fs-card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
 
 /* KPI */
-.fs-kpi { padding:18px 20px; height:100%; min-height:122px; }
-.fs-kpi-top { display:flex; align-items:center; justify-content:space-between; }
-.fs-kpi-label { color:var(--fs-muted); font-size:.82rem; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
-.fs-kpi-icon { width:38px; height:38px; border-radius:12px; display:flex; align-items:center; justify-content:center; font-size:19px; }
-.fs-kpi-value { font-family:'Plus Jakarta Sans',sans-serif; font-size:1.65rem; font-weight:800; color:var(--fs-text); margin-top:8px; white-space:nowrap; }
-.fs-kpi-sub { font-size:.82rem; margin-top:4px; color:var(--fs-muted); }
-.tone-success .fs-kpi-icon { background:#D1FAE5; } .tone-info .fs-kpi-icon { background:#DBEAFE; }
-.tone-warning .fs-kpi-icon { background:#FEF3C7; } .tone-danger .fs-kpi-icon { background:#FEE2E2; }
-.tone-neutral .fs-kpi-icon { background:#F1F5F9; }
+.fs-kpi { padding: 16px 18px; height: 100%; min-height: 108px; }
+.fs-kpi-label { color: var(--muted); font-size: .72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+.fs-kpi-value { font-size: 1.7rem; font-weight: 700; color: var(--ink); margin-top: 8px; white-space: nowrap; letter-spacing: -0.02em; }
+.fs-kpi-sub { font-size: .8rem; margin-top: 4px; color: var(--muted); }
+.fs-kpi-sub.danger { color: var(--red); } .fs-kpi-sub.success { color: var(--primary); }
 
-/* Badges */
-.fs-badge { display:inline-flex; align-items:center; gap:4px; padding:3px 10px; border-radius:999px; font-size:.76rem; font-weight:700; line-height:1.4; white-space:nowrap; }
-.fs-badge.danger { background:#FEE2E2; color:#DC2626; } .fs-badge.warning { background:#FEF3C7; color:#D97706; }
-.fs-badge.success { background:#D1FAE5; color:#059669; } .fs-badge.info { background:#DBEAFE; color:#2563EB; }
-.fs-badge.neutral { background:#F1F5F9; color:#475569; }
+/* Badges / tags */
+.fs-badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: .72rem; font-weight: 600; line-height: 1.5; white-space: nowrap; border: 1px solid transparent; }
+.fs-badge.danger { background: var(--red-bg); color: var(--red); border-color: #FECACA; }
+.fs-badge.warning { background: #FFFBEB; color: #92400E; border-color: #FDE68A; }
+.fs-badge.success { background: #EEF2EF; color: var(--primary); border-color: #CFDCD4; }
+.fs-badge.neutral, .fs-badge.info { background: #F4F4F5; color: #3F3F46; border-color: var(--line); }
 
-/* Product cards */
-.fs-product { overflow:hidden; margin-bottom:10px; }
-.fs-banner { position:relative; height:118px; display:flex; align-items:center; justify-content:center; }
-.fs-banner-emoji { font-size:56px; filter: drop-shadow(0 6px 10px rgba(15,23,42,.18)); }
-.fs-discount { position:absolute; top:12px; right:12px; background:linear-gradient(135deg,#F97316,#EF4444); color:#fff; font-weight:800;
-  font-size:.9rem; padding:5px 11px; border-radius:10px; box-shadow:0 4px 12px rgba(239,68,68,.35); }
-.fs-ribbon { position:absolute; top:12px; left:12px; background:rgba(15,23,42,.78); color:#fff; font-size:.68rem; font-weight:800;
-  letter-spacing:.08em; padding:4px 9px; border-radius:8px; }
-.fs-body { padding:14px 16px 16px 16px; }
-.fs-shop { color:var(--fs-muted); font-size:.78rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.fs-title { font-family:'Plus Jakarta Sans',sans-serif; font-weight:700; font-size:1.02rem; color:var(--fs-text); margin-top:4px;
-  min-height:2.6em; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-.fs-desc { color:var(--fs-muted); font-size:.8rem; min-height:2.5em; line-height:1.25; margin-top:2px;
-  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-.fs-price-row { display:flex; align-items:baseline; gap:8px; margin-top:10px; }
-.fs-price { font-family:'Plus Jakarta Sans',sans-serif; font-size:1.45rem; font-weight:800; color:var(--fs-primary-dark); }
-.fs-old { color:#94A3B8; text-decoration:line-through; font-size:.88rem; }
-.fs-meta { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:.8rem; color:#334155; font-weight:500; }
-.fs-dot { width:8px; height:8px; border-radius:50%; display:inline-block; flex: none; }
-.fs-dot.danger { background:#EF4444; box-shadow:0 0 0 3px #FEE2E2; } .fs-dot.warning { background:#F59E0B; box-shadow:0 0 0 3px #FEF3C7; }
-.fs-dot.success { background:#10B981; box-shadow:0 0 0 3px #D1FAE5; }
-.fs-tags { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; }
+/* Product card: the bordered Streamlit container is the card */
+div[class*="st-key-pcard"] { background: var(--card); border: 1px solid var(--line) !important; border-radius: 10px !important;
+  padding: 0 0 14px 0 !important; gap: 0 !important; overflow: hidden; }
+div[class*="st-key-pcard"] > div { gap: 0 !important; }
+div[class*="st-key-pcard"] .stButton { padding: 14px 14px 0 14px; }
+.fs-photo { position: relative; height: 165px; overflow: hidden; border-radius: 8px 8px 0 0; background: #EDEBE4; }
+.fs-photo img { width: 100%; height: 165px; object-fit: cover; display: block; }
+.fs-photo .fs-off { position: absolute; top: 10px; left: 10px; background: var(--red); color: #fff; font-variant-numeric: tabular-nums;
+  font-weight: 700; font-size: .78rem; padding: 3px 7px; border-radius: 4px; }
+.fs-photo .fs-until { position: absolute; top: 10px; right: 10px; background: rgba(255,255,255,.94); color: var(--ink);
+  font-size: .74rem; font-weight: 600; padding: 3px 8px; border-radius: 4px; }
+.fs-pbody { padding: 12px 14px 0 14px; }
+.fs-pshop { color: var(--muted); font-size: .78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fs-ptitle { font-weight: 700; font-size: 1rem; color: var(--ink); margin-top: 3px; line-height: 1.3; min-height: 2.6em;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.fs-prow { display: flex; align-items: baseline; gap: 8px; margin-top: 10px; }
+.fs-price { font-size: 1.35rem; font-weight: 700; color: var(--ink); letter-spacing: -0.02em; }
+.fs-old { color: #A1A1AA; text-decoration: line-through; font-size: .84rem; }
+.fs-pmeta { margin-top: 2px; padding-bottom: 2px; font-size: .78rem; color: var(--muted); }
+.fs-pmeta .urgent { color: var(--red); font-weight: 600; }
 
-/* Shop cards (nearby list) */
-.fs-shopcard { padding:16px 18px; margin-bottom:8px; }
-.fs-shopcard-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; }
-.fs-shopcard-name { font-family:'Plus Jakarta Sans',sans-serif; font-weight:700; font-size:1.02rem; color:var(--fs-text); }
-.fs-shopcard-addr { color:var(--fs-muted); font-size:.82rem; margin-top:2px; }
-.fs-dist { text-align:right; white-space:nowrap; }
-.fs-dist-km { font-family:'Plus Jakarta Sans',sans-serif; font-weight:800; font-size:1.2rem; color:var(--fs-primary-dark); }
-.fs-dist-walk { font-size:.76rem; color:var(--fs-muted); }
+/* Pickup points */
+.fs-point { padding: 14px 16px; margin-bottom: 8px; }
+.fs-point-head { display: flex; justify-content: space-between; gap: 12px; }
+.fs-point-name { font-weight: 700; color: var(--ink); }
+.fs-point-addr { color: var(--muted); font-size: .82rem; margin-top: 2px; }
+.fs-point-dist { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 700; color: var(--ink); }
+.fs-point-dist small { display: block; font-family: var(--sans); font-weight: 500; color: var(--muted); font-size: .76rem; }
+.fs-point-tags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 
-/* Ticket */
-.fs-ticket { position:relative; background:#fff; border:1px solid var(--fs-border); border-radius:18px; box-shadow: var(--fs-shadow); overflow:visible; margin-bottom:10px; }
-.fs-ticket-top { padding:18px 20px 14px 20px; background: linear-gradient(135deg,#ECFDF5 0%,#FFFFFF 70%); border-radius:18px 18px 0 0; }
-.fs-ticket-label { font-size:.72rem; font-weight:800; color:var(--fs-primary-dark); letter-spacing:.1em; text-transform:uppercase; }
-.fs-ticket-shop { font-family:'Plus Jakarta Sans',sans-serif; font-weight:800; font-size:1.1rem; color:var(--fs-text); margin-top:6px; }
-.fs-ticket-product { color:#334155; font-size:.9rem; margin-top:2px; }
-.fs-ticket-sep { position:relative; height:0; border-top:2px dashed #CBD5E1; margin:0 14px; }
-.fs-ticket-sep::before, .fs-ticket-sep::after { content:""; position:absolute; top:-12px; width:22px; height:22px; border-radius:50%;
-  background: var(--fs-bg); border:1px solid var(--fs-border); }
-.fs-ticket-sep::before { left:-26px; clip-path: inset(0 0 0 50%); } .fs-ticket-sep::after { right:-26px; clip-path: inset(0 50% 0 0); }
-.fs-ticket-bottom { padding:14px 20px 18px 20px; text-align:center; }
-.fs-code-label { font-size:.74rem; color:var(--fs-muted); font-weight:700; text-transform:uppercase; letter-spacing:.1em; }
-.fs-code { font-family:'Plus Jakarta Sans',monospace; font-size:2.3rem; font-weight:800; letter-spacing:.08em; color:var(--fs-text); margin:2px 0 8px 0; }
-.fs-ticket.done .fs-code { color:#94A3B8; text-decoration: line-through; }
-.fs-ticket-info { font-size:.84rem; color:#334155; line-height:1.6; text-align:left; background:var(--fs-bg); border-radius:12px; padding:10px 12px; }
+/* Boarding-pass ticket */
+.fs-ticket { display: flex; background: var(--card); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; overflow: hidden; }
+.fs-ticket-main { flex: 1 1 auto; padding: 16px 18px; min-width: 0; }
+.fs-ticket-eyebrow { font-size: .68rem; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.fs-ticket-shop { font-weight: 700; font-size: 1.02rem; color: var(--ink); margin-top: 4px; }
+.fs-ticket-item { color: #3F3F46; font-size: .88rem; margin-top: 2px; }
+.fs-ticket-grid { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin-top: 12px; font-size: .82rem; }
+.fs-ticket-grid dt { color: var(--muted); } .fs-ticket-grid dd { margin: 0; color: var(--ink); }
+.fs-ticket-links { margin-top: 12px; font-size: .82rem; }
+.fs-ticket-links a { color: var(--primary); font-weight: 600; text-decoration: none; border-bottom: 1px solid #CFDCD4; }
+.fs-ticket-links a + a { margin-left: 14px; }
+.fs-ticket-stub { position: relative; flex: 0 0 168px; border-left: 2px dashed var(--line); padding: 16px 14px; display: flex;
+  flex-direction: column; justify-content: center; align-items: center; text-align: center; background: #FBFBF9; }
+.fs-ticket-stub::before, .fs-ticket-stub::after { content: ""; position: absolute; left: -9px; width: 16px; height: 16px; border-radius: 50%;
+  background: var(--bg); border: 1px solid var(--line); }
+.fs-ticket-stub::before { top: -9px; } .fs-ticket-stub::after { bottom: -9px; }
+.fs-code-label { font-size: .66rem; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.fs-code { font-family: var(--mono); font-size: 1.55rem; font-weight: 700; color: var(--ink); margin: 4px 0 10px 0; letter-spacing: .02em; }
+.fs-ticket.done .fs-code { color: #A1A1AA; }
 
 /* Empty state */
-.fs-empty { text-align:center; padding:40px 24px; border:1.5px dashed #CBD5E1; border-radius:18px; background:#fff; margin:10px 0; }
-.fs-empty-emoji { font-size:52px; } .fs-empty-title { font-family:'Plus Jakarta Sans',sans-serif; font-weight:700; font-size:1.15rem; margin-top:8px; color:var(--fs-text); }
-.fs-empty-text { color:var(--fs-muted); font-size:.9rem; margin-top:4px; }
+.fs-empty { padding: 34px 24px; border: 1px dashed #D4D4D8; border-radius: 10px; background: var(--card); text-align: center; margin: 6px 0; }
+.fs-empty-title { font-weight: 700; color: var(--ink); }
+.fs-empty-text { color: var(--muted); font-size: .88rem; margin-top: 4px; }
 
-/* Section heading */
-.fs-section { display:flex; align-items:center; gap:10px; margin: 18px 0 10px 0; }
-.fs-section h3 { margin:0 !important; padding:0 !important; font-size:1.2rem !important; }
-.fs-section-sub { color:var(--fs-muted); font-size:.86rem; margin:-4px 0 12px 0; }
-
-/* Eco profile */
-.fs-eco { padding:22px; text-align:center; }
-.fs-eco-big { font-family:'Plus Jakarta Sans',sans-serif; font-size:2.1rem; font-weight:800; color:var(--fs-text); }
-.fs-eco-label { color:var(--fs-muted); font-size:.85rem; font-weight:600; }
-.fs-level { height:10px; background:#E2E8F0; border-radius:999px; overflow:hidden; margin-top:8px; }
-.fs-level > div { height:100%; background: linear-gradient(90deg,#34D399,#059669); border-radius:999px; }
-
-/* Plotly / dataframes / forms */
-[data-testid="stPlotlyChart"], [data-testid="stDataFrame"] { background:#fff; border:1px solid var(--fs-border); border-radius:16px; padding:8px; box-shadow: var(--fs-shadow); }
-[data-testid="stForm"] { background:#fff; border:1px solid var(--fs-border) !important; border-radius:16px; box-shadow: var(--fs-shadow); }
-[data-testid="stExpander"] details { background:#fff; border-radius:14px !important; }
-.stTabs [data-baseweb="tab-list"] { gap: 6px; }
-.stTabs [data-baseweb="tab"] { border-radius:10px 10px 0 0; padding: 8px 14px; font-weight:600; }
+/* Eco level */
+.fs-level { height: 6px; background: #E4E4E7; border-radius: 999px; overflow: hidden; margin-top: 10px; }
+.fs-level > div { height: 100%; background: var(--primary); }
+.fs-list-row { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: .88rem; }
+.fs-list-row:last-child { border-bottom: none; }
+.fs-list-row .off { color: #A1A1AA; }
 
 /* Auth */
-.fs-demo { padding:16px; text-align:left; min-height:128px; }
-.fs-demo-emoji { font-size:28px; } .fs-demo-title { font-weight:700; margin-top:6px; color:var(--fs-text); }
-.fs-demo-text { color:var(--fs-muted); font-size:.82rem; margin-top:2px; }
+.fs-demo { padding: 14px 16px; margin-bottom: 10px; }
+.fs-demo-title { font-weight: 700; color: var(--ink); }
+.fs-demo-text { color: var(--muted); font-size: .82rem; margin-top: 2px; }
 </style>
 """
 
 
 def inject_css() -> None:
-    """Inject global fonts and component styles."""
+    """Inject fonts and component styles."""
     st.markdown(_CSS, unsafe_allow_html=True)
 
 
 # --------------------------------------------------------------------------------------
-# HTML components (markup is built without leading indentation so Markdown keeps it as HTML)
+# HTML components (no leading indentation so Markdown keeps the markup as HTML)
 # --------------------------------------------------------------------------------------
+def render_html(markup: str) -> None:
+    st.markdown(markup, unsafe_allow_html=True)
+
+
 def badge(text: str, tone: str = "neutral") -> str:
     return f'<span class="fs-badge {esc(tone)}">{esc(text)}</span>'
 
@@ -274,136 +333,125 @@ def status_badge(status: str) -> str:
 
 
 def risk_badge(level: str) -> str:
-    return badge(f"Риск: {level}", RISK_TONES.get(level, "neutral"))
+    return badge(f"Риск: {level.lower()}", RISK_TONES.get(level, "neutral"))
 
 
 def expiry_badge(days_left: int) -> str:
     days = int(days_left)
     if days <= 0:
-        return badge("⏳ Истекает сегодня", "danger")
+        return badge("Истекает сегодня", "danger")
     if days == 1:
-        return badge("⏳ Остался 1 день", "danger")
+        return badge("Остался 1 день", "danger")
     if days == 2:
-        return badge("⏳ 2 дня", "warning")
-    return badge(f"✓ {days} дн.", "success")
+        return badge("Осталось 2 дня", "warning")
+    return badge(f"Срок {days} дн.", "neutral")
 
 
-def render_html(markup: str) -> None:
-    st.markdown(markup, unsafe_allow_html=True)
-
-
-def hero(title: str, subtitle: str, emoji: str = "🌱", chips: list[str] | None = None) -> None:
-    chips_html = "".join(f'<span class="fs-hero-chip">{esc(c)}</span>' for c in (chips or []))
-    render_html(
-        f'<div class="fs-hero"><h1>{esc(title)}</h1><p>{esc(subtitle)}</p>{chips_html}'
-        f'<div class="fs-hero-emoji">{emoji}</div></div>'
-    )
+def hero(title: str, subtitle: str = "", _emoji: str = "", chips: list[str] | None = None, eyebrow: str = "") -> None:
+    """Editorial page header: eyebrow, title, muted lede and a quiet meta line."""
+    eyebrow_html = f'<div class="fs-eyebrow">{esc(eyebrow)}</div>' if eyebrow else ""
+    meta = "".join(f"<span>{esc(c)}</span>" for c in (chips or []))
+    meta_html = f'<div class="fs-page-meta">{meta}</div>' if meta else ""
+    sub_html = f"<p>{esc(subtitle)}</p>" if subtitle else ""
+    render_html(f'<div class="fs-page">{eyebrow_html}<h1>{esc(title)}</h1>{sub_html}{meta_html}</div>')
 
 
 def section(title: str, subtitle: str | None = None) -> None:
-    render_html(f'<div class="fs-section"><h3>{esc(title)}</h3></div>')
-    if subtitle:
-        render_html(f'<div class="fs-section-sub">{esc(subtitle)}</div>')
+    sub = f"<p>{esc(subtitle)}</p>" if subtitle else ""
+    render_html(f'<div class="fs-section"><h3>{esc(title)}</h3>{sub}</div>')
 
 
-def kpi_card(icon: str, label: str, value: str, sub: str = "", tone: str = "success") -> str:
+def kpi_card(_icon: str, label: str, value: str, sub: str = "", tone: str = "neutral") -> str:
+    sub_tone = tone if tone in ("danger", "success") else ""
     return (
-        f'<div class="fs-card fs-kpi tone-{esc(tone)}"><div class="fs-kpi-top">'
-        f'<span class="fs-kpi-label">{esc(label)}</span><span class="fs-kpi-icon">{icon}</span></div>'
-        f'<div class="fs-kpi-value">{esc(value)}</div><div class="fs-kpi-sub">{esc(sub)}</div></div>'
+        f'<div class="fs-card fs-kpi"><div class="fs-kpi-label">{esc(label)}</div>'
+        f'<div class="fs-kpi-value">{esc(value)}</div><div class="fs-kpi-sub {sub_tone}">{esc(sub)}</div></div>'
     )
 
 
 def kpi_row(cards: list[tuple[str, str, str, str, str]]) -> None:
-    """Render a row of KPI cards: (icon, label, value, sub, tone)."""
+    """Row of KPI cards: (icon — ignored, label, value, sub, tone)."""
     cols = st.columns(len(cards))
     for col, card in zip(cols, cards):
         with col:
             render_html(kpi_card(*card))
 
 
-def stock_tone(stock: float, days_left: int) -> str:
-    if days_left <= 0 or stock <= 2:
-        return "danger"
-    if days_left <= 1 or stock <= 5:
-        return "warning"
-    return "success"
-
-
 def product_card(row: dict[str, Any], distance_km: float | None = None) -> str:
-    """Marketplace card: category banner, discount badge, prices in ₸, stock & pickup indicator."""
+    """Marketplace card content: photo with discount and pickup tags, venue, title, prices."""
     is_box = bool(row.get("is_surprise_box"))
-    emoji, gradient = category_visual(row.get("category", ""), is_box)
     pct = int(row.get("discount_percent", 0))
     stock = int(float(row.get("current_stock", 0)))
     days = int(row.get("expiry_days_left", 0))
-    tone = stock_tone(stock, days)
-    dist = f" · {distance_km:.1f} км" if distance_km is not None else ""
-    discount_html = f'<span class="fs-discount">-{pct}%</span>' if pct else ""
-    ribbon = '<span class="fs-ribbon">MAGIC BOX</span>' if is_box else ""
-    old_price = (
-        f'<span class="fs-old">{fmt_kzt(row["original_price"])}</span>'
-        if pct and row.get("original_price")
-        else ""
-    )
-    tags = expiry_badge(days) if not is_box else badge("🎲 Состав — сюрприз", "info")
+    shop_line = esc(row.get("shop_name", ""))
+    if distance_km is not None:
+        shop_line += f" • {distance_km:.1f} км"
+    off = f'<span class="fs-off">-{pct}%</span>' if pct else ""
+    until = f'<span class="fs-until">до {esc(pickup_until(row.get("shop_hours")))}</span>'
+    old = f'<span class="fs-old">{fmt_kzt(row["original_price"])}</span>' if pct and row.get("original_price") else ""
+    if is_box:
+        meta = f"Сюрприз-бокс · осталось {stock} шт."
+    elif days <= 1:
+        meta = f'Осталось {stock} шт. · <span class="urgent">{"срок сегодня" if days <= 0 else "срок до завтра"}</span>'
+    else:
+        meta = f"Осталось {stock} шт. · срок {days} дн."
+    img = esc(photo_url(row.get("category", ""), row.get("name", ""), is_box))
     return (
-        f'<div class="fs-card fs-product"><div class="fs-banner" style="background:{gradient}">'
-        f'<span class="fs-banner-emoji">{emoji}</span>{ribbon}{discount_html}</div>'
-        f'<div class="fs-body"><div class="fs-shop">🏪 {esc(row.get("shop_name", ""))}{esc(dist)}</div>'
-        f'<div class="fs-title">{esc(row.get("name", ""))}</div>'
-        f'<div class="fs-desc">{esc(row.get("description", ""))}</div>'
-        f'<div class="fs-price-row"><span class="fs-price">{fmt_kzt(row.get("unit_price"))}</span>{old_price}</div>'
-        f'<div class="fs-meta"><span class="fs-dot {tone}"></span>Осталось {stock} шт. • Забрать до '
-        f'{esc(pickup_until(row.get("shop_hours")))}</div><div class="fs-tags">{tags}</div></div></div>'
+        f'<div class="fs-photo"><img src="{img}" alt="{esc(row.get("name", ""))}" loading="lazy">{off}{until}</div>'
+        f'<div class="fs-pbody"><div class="fs-pshop">{shop_line}</div>'
+        f'<div class="fs-ptitle">{esc(row.get("name", ""))}</div>'
+        f'<div class="fs-prow"><span class="fs-price">{fmt_kzt(row.get("unit_price"))}</span>{old}</div>'
+        f'<div class="fs-pmeta">{meta}</div></div>'
     )
 
 
 def shop_card(shop: dict[str, Any]) -> str:
-    """Nearby pickup point card with distance and walking time."""
-    tags = [badge(f"🕒 {shop.get('working_hours') or '—'}", "neutral")]
+    """Nearby pickup point with distance and walking time."""
+    tags = [badge(f"Выдача {shop.get('working_hours') or '—'}", "neutral")]
     if shop.get("deals_count"):
-        tags.append(badge(f"🏷️ {shop['deals_count']} предложений", "success"))
+        tags.append(badge(f"{shop['deals_count']} предложений", "success"))
     if shop.get("max_discount"):
-        tags.append(badge(f"до -{shop['max_discount']}%", "danger"))
-    if shop.get("boxes_count"):
-        tags.append(badge(f"🎁 {shop['boxes_count']} бокс", "info"))
+        tags.append(badge(f"до −{shop['max_discount']}%", "danger"))
     return (
-        f'<div class="fs-card fs-shopcard"><div class="fs-shopcard-head"><div>'
-        f'<div class="fs-shopcard-name">🏪 {esc(shop.get("display_name"))}</div>'
-        f'<div class="fs-shopcard-addr">📍 {esc(shop.get("address"))}, Алматы</div></div>'
-        f'<div class="fs-dist"><div class="fs-dist-km">{shop["distance_km"]:.1f} км</div>'
-        f'<div class="fs-dist-walk">🚶 ~{shop["walk_minutes"]} мин</div></div></div>'
-        f'<div class="fs-tags">{"".join(tags)}</div></div>'
+        f'<div class="fs-card fs-point"><div class="fs-point-head"><div>'
+        f'<div class="fs-point-name">{esc(shop.get("display_name"))}</div>'
+        f'<div class="fs-point-addr">{esc(shop.get("address"))}, Алматы</div></div>'
+        f'<div class="fs-point-dist">{shop["distance_km"]:.1f} км<small>~{shop["walk_minutes"]} мин пешком</small></div></div>'
+        f'<div class="fs-point-tags">{"".join(tags)}</div></div>'
     )
 
 
 def ticket(booking: dict[str, Any]) -> str:
-    """Digital pickup ticket with tear-off line and large pickup code."""
+    """Boarding-pass style pickup ticket: order details left, monospace code and status right."""
     status = booking.get("status", "active")
     done = " done" if status != "active" else ""
-    saved = float(booking.get("original_total", 0)) - float(booking.get("total_price", 0))
-    saved_html = f" · экономия {fmt_kzt(saved)}" if saved > 0 else ""
+    saved = float(booking.get("original_total", 0) or 0) - float(booking.get("total_price", 0) or 0)
+    lat, lon = booking.get("shop_lat"), booking.get("shop_lon")
+    links = ""
+    if lat is not None and lon is not None and status == "active":
+        links = (
+            f'<div class="fs-ticket-links"><a href="https://2gis.kz/almaty/geo/{lon},{lat}" target="_blank" rel="noopener">Маршрут в 2ГИС</a>'
+            f'<a href="https://www.google.com/maps/dir/?api=1&destination={lat},{lon}" target="_blank" rel="noopener">Google Maps</a></div>'
+        )
+    saved_row = f"<dt>Экономия</dt><dd class='num'>{fmt_kzt(saved)}</dd>" if saved > 0 else ""
     return (
-        f'<div class="fs-ticket{done}"><div class="fs-ticket-top">'
-        f'<div style="display:flex;justify-content:space-between;align-items:center">'
-        f'<span class="fs-ticket-label">🌱 Талон FoodSave</span>{status_badge(status)}</div>'
+        f'<div class="fs-ticket{done}"><div class="fs-ticket-main">'
+        f'<div class="fs-ticket-eyebrow">Талон самовывоза</div>'
         f'<div class="fs-ticket-shop">{esc(booking.get("shop_name"))}</div>'
-        f'<div class="fs-ticket-product">{int(booking.get("quantity", 1))} × {esc(booking.get("product_name"))}</div>'
-        f'</div><div class="fs-ticket-sep"></div><div class="fs-ticket-bottom">'
-        f'<div class="fs-code-label">Код выдачи</div>'
-        f'<div class="fs-code">{esc(booking.get("display_code"))}</div>'
-        f'<div class="fs-ticket-info">📍 {esc(booking.get("shop_address"))}, Алматы<br>'
-        f'🕒 Выдача: {esc(booking.get("shop_hours") or "—")}<br>'
-        f'💳 К оплате при получении: <b>{fmt_kzt(booking.get("total_price"))}</b>{esc(saved_html)}</div>'
-        f'</div></div>'
+        f'<div class="fs-ticket-item">{int(booking.get("quantity", 1))} × {esc(booking.get("product_name"))}</div>'
+        f'<dl class="fs-ticket-grid"><dt>Адрес</dt><dd>{esc(booking.get("shop_address"))}, Алматы</dd>'
+        f'<dt>Выдача</dt><dd>{esc(booking.get("shop_hours") or "—")}</dd>'
+        f"<dt>К оплате</dt><dd class='num'><b>{fmt_kzt(booking.get('total_price'))}</b></dd>{saved_row}</dl>"
+        f"{links}</div>"
+        f'<div class="fs-ticket-stub"><div class="fs-code-label">Код выдачи</div>'
+        f'<div class="fs-code">{esc(short_code(booking.get("display_code")))}</div>{status_badge(status)}</div></div>'
     )
 
 
-def empty_state(emoji: str, title: str, text: str) -> None:
+def empty_state(_emoji: str, title: str, text: str) -> None:
     render_html(
-        f'<div class="fs-empty"><div class="fs-empty-emoji">{emoji}</div>'
-        f'<div class="fs-empty-title">{esc(title)}</div><div class="fs-empty-text">{esc(text)}</div></div>'
+        f'<div class="fs-empty"><div class="fs-empty-title">{esc(title)}</div>'
+        f'<div class="fs-empty-text">{esc(text)}</div></div>'
     )
 
 
@@ -425,36 +473,41 @@ def _has_date_x(fig) -> bool:
     return False
 
 
-def style_fig(fig, height: int | None = None, title: str | None = None, legend_bottom: bool = False):
-    """Apply the unified FoodSave chart style: transparent bg, palette, soft grid, tidy hovers."""
+def style_fig(fig, height: int | None = None, title: str | None = None, legend_bottom: bool = False,
+              show_legend: bool | None = None):
+    """Unified restrained chart style: transparent background, muted palette, hairline grid."""
+    multi = len([t for t in fig.data if getattr(t, "showlegend", None) is not False]) > 1
     fig.update_layout(
         template="plotly_white",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         colorway=CHART_COLORS,
         separators=". ",  # decimal point, space as thousands separator: 1 800 ₸
-        font=dict(family="Inter, Plus Jakarta Sans, sans-serif", color=SLATE, size=13),
-        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor=BORDER, font=dict(color=SLATE, family="Inter")),
-        margin=dict(l=16, r=16, t=56 if (title or fig.layout.title.text) else 20, b=16),
+        font=dict(family="Plus Jakarta Sans, Inter, Segoe UI, sans-serif", color=MUTED, size=12),
+        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor=BORDER, font=dict(color=INK, family="Plus Jakarta Sans, sans-serif")),
+        margin=dict(l=8, r=8, t=44 if title else 12, b=8),
+        showlegend=multi if show_legend is None else show_legend,
         legend=dict(
             orientation="h",
             yanchor="top" if legend_bottom else "bottom",
-            y=-0.2 if legend_bottom else 1.02,
-            xanchor="center" if legend_bottom else "right",
-            x=0.5 if legend_bottom else 1,
+            y=-0.18 if legend_bottom else 1.0,
+            xanchor="right" if (title and not legend_bottom) else "left",
+            x=1 if (title and not legend_bottom) else 0,
             title_text="",
             bgcolor="rgba(0,0,0,0)",
+            font=dict(size=11),
         ),
+        bargap=0.35,
     )
-    title_font = dict(size=16, family="Plus Jakarta Sans, Inter, Segoe UI, sans-serif", color=SLATE)
     if title:
-        fig.update_layout(title=dict(text=title, font=title_font))
-    elif fig.layout.title.text:
-        fig.update_layout(title_font=title_font)
+        fig.update_layout(
+            title=dict(text=title, x=0, xanchor="left", font=dict(size=14, family="Plus Jakarta Sans, sans-serif", color=INK))
+        )
     if height:
         fig.update_layout(height=height)
     if _has_date_x(fig):
         fig.update_xaxes(tickformat="%d.%m", hoverformat="%d.%m.%Y")
-    fig.update_xaxes(gridcolor=BORDER, zerolinecolor=BORDER, linecolor=BORDER)
-    fig.update_yaxes(gridcolor=BORDER, zerolinecolor=BORDER, linecolor=BORDER)
+    fig.update_xaxes(gridcolor="#EFEFEF", zerolinecolor=BORDER, linecolor=BORDER, showline=False)
+    fig.update_yaxes(gridcolor="#EFEFEF", zerolinecolor=BORDER, linecolor=BORDER, showline=False,
+                     exponentformat="none", separatethousands=True)
     return fig
