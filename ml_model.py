@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -65,6 +66,66 @@ def _add_time_features(df: pd.DataFrame) -> pd.DataFrame:
     return feat
 
 
+@lru_cache(maxsize=1024)
+def _ml_base_forecast(
+    series: tuple[float, ...],
+    start_date_iso: str,
+    last_date_iso: str,
+    horizon_days: int,
+) -> tuple[tuple[str, float], ...]:
+    """Train a RandomForest on one product's daily series and forecast N days ahead.
+
+    Pure function of the sales series, cached so re-renders and stock/discount edits
+    do not retrain models (only new sales history invalidates the cache).
+    """
+    daily = pd.DataFrame(
+        {
+            "date": pd.date_range(start_date_iso, periods=len(series), freq="D"),
+            "quantity_sold": list(series),
+        }
+    )
+    featured = _add_time_features(daily).dropna().reset_index(drop=True)
+    model = RandomForestRegressor(
+        n_estimators=60,
+        max_depth=6,
+        min_samples_leaf=2,
+        random_state=42,
+        n_jobs=1,
+    )
+    model.fit(featured[FEATURE_COLUMNS], featured["quantity_sold"])
+
+    series_values = list(series)
+    last_trend_idx = float(len(series) - 1)
+    last_date = pd.Timestamp(last_date_iso)
+    out: list[tuple[str, float]] = []
+    for step in range(1, horizon_days + 1):
+        f_date = last_date + timedelta(days=step)
+        dow = f_date.dayofweek
+        row_features = pd.DataFrame(
+            [
+                {
+                    "day_of_week": dow,
+                    "is_weekend": int(dow >= 5),
+                    "is_friday": int(dow == 4),
+                    "trend_idx": last_trend_idx + step,
+                    "rolling_mean_7": float(np.mean(series_values[-7:])),
+                    "rolling_mean_14": float(np.mean(series_values[-14:])),
+                    "lag_1": float(series_values[-1]),
+                    "lag_7": float(series_values[-7] if len(series_values) >= 7 else series_values[-1]),
+                }
+            ]
+        )
+        base_pred = max(0.5, float(model.predict(row_features)[0]))
+        series_values.append(base_pred)
+        out.append((f_date.date().isoformat(), base_pred))
+    return tuple(out)
+
+
+def clear_forecast_cache() -> None:
+    """Drop cached models (used by the admin «global ML recalculation»)."""
+    _ml_base_forecast.cache_clear()
+
+
 def forecast_product_demand(
     product_row: pd.Series | dict[str, Any],
     product_history_df: pd.DataFrame,
@@ -95,45 +156,18 @@ def forecast_product_demand(
                 {"date": f_date.date().isoformat(), "predicted_demand": pred}
             )
     else:
-        featured = _add_time_features(daily).dropna().reset_index(drop=True)
-        model = RandomForestRegressor(
-            n_estimators=60,
-            max_depth=6,
-            min_samples_leaf=2,
-            random_state=42,
-        )
-        model.fit(featured[FEATURE_COLUMNS], featured["quantity_sold"])
-
-        series_values = list(daily["quantity_sold"].astype(float).values)
-        last_trend_idx = float(len(daily) - 1)
         last_date = max(daily["date"].max(), today)
-
-        for step in range(1, horizon_days + 1):
-            f_date = last_date + timedelta(days=step)
-            dow = f_date.dayofweek
-            row_features = pd.DataFrame(
-                [
-                    {
-                        "day_of_week": dow,
-                        "is_weekend": int(dow >= 5),
-                        "is_friday": int(dow == 4),
-                        "trend_idx": last_trend_idx + step,
-                        "rolling_mean_7": float(np.mean(series_values[-7:])),
-                        "rolling_mean_14": float(np.mean(series_values[-14:])),
-                        "lag_1": float(series_values[-1]),
-                        "lag_7": float(
-                            series_values[-7] if len(series_values) >= 7 else series_values[-1]
-                        ),
-                    }
-                ]
-            )
-            base_pred = max(0.5, float(model.predict(row_features)[0]))
-            series_values.append(base_pred)
-            adjusted_pred = round(base_pred * discount_multiplier, 2)
+        base_curve = _ml_base_forecast(
+            tuple(float(v) for v in daily["quantity_sold"].values),
+            daily["date"].min().date().isoformat(),
+            last_date.date().isoformat(),
+            horizon_days,
+        )
+        for f_date_iso, base_pred in base_curve:
             daily_forecasts.append(
                 {
-                    "date": f_date.date().isoformat(),
-                    "predicted_demand": adjusted_pred,
+                    "date": f_date_iso,
+                    "predicted_demand": round(base_pred * discount_multiplier, 2),
                 }
             )
 
@@ -197,11 +231,17 @@ def forecast_product_demand(
 
 def build_inventory_forecast_df(
     horizon_days: int = 7,
+    owner_id: int | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[dict[str, Any]]]]:
-    """Compute ML demand forecasts and waste-risk metrics for all products."""
-    products_df = get_all_products_df()
-    sales_df = get_sales_history_df()
+    """Compute ML demand forecasts and waste-risk metrics for a venue (or all venues).
 
+    Surprise boxes are excluded: they are already a sell-off channel for leftovers.
+    """
+    products_df = get_all_products_df(owner_id)
+    sales_df = get_sales_history_df(owner_id=owner_id)
+
+    if not products_df.empty:
+        products_df = products_df[~products_df["is_surprise_box"]]
     if products_df.empty:
         return pd.DataFrame(), {}
 
@@ -220,6 +260,7 @@ def build_inventory_forecast_df(
         records.append(
             {
                 "id": int(prod["id"]),
+                "owner_id": int(prod["owner_id"]),
                 "name": prod["name"],
                 "category": prod["category"],
                 "unit_price": float(prod["unit_price"]),

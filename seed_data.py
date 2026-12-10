@@ -1,287 +1,301 @@
-"""Realistic 90-day synthetic dataset generator for FoodSave AI."""
+"""Demo dataset for FoodSave AI — Almaty Edition.
+
+Creates 1 admin, 1 buyer («Айда») and 5 partner venues in different districts of Almaty
+with real coordinates, evening pickup hours, products priced in tenge (₸), 90 days of
+sales history and a few demo bookings.
+
+Demo accounts (passwords are for the local demo database only):
+
+| Role   | Login         | Password  |
+|--------|---------------|-----------|
+| admin  | admin         | admin123  |
+| buyer  | aida          | aida123   |
+| shop   | freshbakery   | shop123   |
+| shop   | greenmarket   | shop123   |
+| shop   | ecobistro     | shop123   |
+| shop   | samaldeli     | shop123   |
+| shop   | alataufarm    | shop123   |
+"""
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import numpy as np
 
-from database import Product, SalesHistory, init_db, is_database_empty, session_scope
+from database import (
+    BOOKING_ACTIVE,
+    BOOKING_COMPLETED,
+    ECO_POINTS_PER_KG,
+    ECO_POINTS_PER_ORDER,
+    ROLE_ADMIN,
+    ROLE_BUYER,
+    ROLE_SHOP,
+    SURPRISE_BOX_CATEGORY,
+    Booking,
+    Product,
+    SalesHistory,
+    User,
+    hash_password,
+    init_db,
+    is_database_empty,
+    session_scope,
+)
 
-PRODUCT_CATALOG = [
-    # Молочка (5)
+DEMO_ADMIN = {"username": "admin", "email": "admin@foodsave.kz", "password": "admin123"}
+DEMO_BUYER = {
+    "username": "aida",
+    "email": "aida@foodsave.kz",
+    "password": "aida123",
+    "organization_name": "Айда",
+    "phone": "+7 701 555 16 02",
+}
+DEMO_SHOP_PASSWORD = "shop123"
+
+# Product tuple: (name, category, price ₸, stock, expiry_days, base_demand, waste_prob,
+#                 discount %, unit_weight_kg, description)
+SHOPS = [
     {
-        "name": "Молоко 3.2% 1л",
-        "category": "Молочка",
-        "unit_price": 115.0,
-        "current_stock": 42,
-        "expiry_days_left": 2,
-        "base_demand": 18.0,
-        "weekend_mult": 1.25,
-        "trend": 0.04,
-        "waste_prob": 0.30,
+        "username": "freshbakery",
+        "email": "hello@freshbakery.kz",
+        "organization_name": "FreshBakery Dostyk",
+        "address": "пр. Достык, 89",
+        "latitude": 43.2415,
+        "longitude": 76.9566,
+        "working_hours": "19:00–21:30",
+        "phone": "+7 727 311 89 89",
+        "products": [
+            ("Круассан сливочный", "Выпечка", 650, 24, 1, 16, 0.42, 50, 0.08, "Слоёный круассан на сливочном масле"),
+            ("Багет французский", "Выпечка", 450, 18, 1, 14, 0.45, 0, 0.25, "Хрустящий багет на закваске"),
+            ("Хлеб Бородинский", "Выпечка", 380, 12, 3, 11, 0.22, 0, 0.5, "Ржаной хлеб с кориандром"),
+            ("Булочка с корицей", "Выпечка", 550, 16, 2, 9, 0.38, 30, 0.12, "Синнабон с крем-чиз глазурью"),
+            ("Эклер ванильный", "Десерты", 700, 14, 2, 8, 0.35, 0, 0.09, "Заварное тесто, ванильный крем"),
+            ("Чизкейк Нью-Йорк (кусок)", "Десерты", 1500, 8, 3, 5, 0.25, 0, 0.15, "Классический чизкейк"),
+            ("Сюрприз-бокс «Выпечка дня»", SURPRISE_BOX_CATEGORY, 3600, 5, 0, 0, 0, 50, 1.2,
+             "4–6 изделий из сегодняшней выпечки: круассаны, булочки, хлеб"),
+        ],
     },
     {
-        "name": "Кефир 2.5% 1л",
-        "category": "Молочка",
-        "unit_price": 105.0,
-        "current_stock": 28,
-        "expiry_days_left": 2,
-        "base_demand": 11.0,
-        "weekend_mult": 1.15,
-        "trend": 0.02,
-        "waste_prob": 0.28,
+        "username": "greenmarket",
+        "email": "info@greenmarket.kz",
+        "organization_name": "GreenMarket Арбат",
+        "address": "ул. Жибек Жолы, 64",
+        "latitude": 43.2618,
+        "longitude": 76.9412,
+        "working_hours": "20:00–22:00",
+        "phone": "+7 727 222 64 64",
+        "products": [
+            ("Молоко 3.2% 1л", "Молочка", 780, 30, 2, 18, 0.30, 0, 1.03, "Пастеризованное молоко, Алматинская обл."),
+            ("Кефир 2.5% 1л", "Молочка", 690, 22, 2, 11, 0.28, 30, 1.03, "Кефир классический"),
+            ("Творог 5% 350г", "Молочка", 1150, 15, 4, 9, 0.18, 0, 0.35, "Рассыпчатый творог"),
+            ("Йогурт греческий 150г", "Молочка", 520, 26, 3, 10, 0.25, 0, 0.15, "Густой йогурт без сахара"),
+            ("Томаты черри 250г", "Овощи и фрукты", 1250, 18, 3, 10, 0.24, 0, 0.25, "Сладкие томаты черри"),
+            ("Огурцы тепличные 1кг", "Овощи и фрукты", 990, 14, 4, 12, 0.20, 0, 1.0, "Местные тепличные огурцы"),
+            ("Салат Айсберг", "Овощи и фрукты", 890, 20, 1, 7, 0.40, 50, 0.45, "Хрустящий салат"),
+            ("Сюрприз-бокс «Свежие продукты»", SURPRISE_BOX_CATEGORY, 5000, 4, 0, 0, 0, 60, 2.5,
+             "Набор овощей, фруктов и молочки с коротким сроком"),
+        ],
     },
     {
-        "name": "Творог 5% 200г",
-        "category": "Молочка",
-        "unit_price": 135.0,
-        "current_stock": 18,
-        "expiry_days_left": 5,
-        "base_demand": 12.0,
-        "weekend_mult": 1.20,
-        "trend": 0.03,
-        "waste_prob": 0.18,
+        "username": "ecobistro",
+        "email": "chef@ecobistro.kz",
+        "organization_name": "EcoBistro Бостандык",
+        "address": "ул. Тимирязева, 42",
+        "latitude": 43.2265,
+        "longitude": 76.9125,
+        "working_hours": "18:30–21:00",
+        "phone": "+7 727 355 42 42",
+        "products": [
+            ("Салат Цезарь с курицей", "Готовые блюда", 2400, 10, 1, 8, 0.35, 40, 0.3, "Романо, курица гриль, пармезан"),
+            ("Плов по-алматински", "Готовые блюда", 2200, 12, 1, 10, 0.30, 0, 0.4, "Порция плова с говядиной"),
+            ("Лагман гуйру", "Готовые блюда", 2300, 9, 1, 7, 0.30, 0, 0.45, "Тянутая лапша с овощами и мясом"),
+            ("Суп дня", "Готовые блюда", 1500, 10, 1, 9, 0.32, 0, 0.35, "Крем-суп из тыквы"),
+            ("Самса с говядиной", "Выпечка", 600, 20, 2, 15, 0.28, 30, 0.15, "Самса из тандыра"),
+            ("Сюрприз-бокс «Ужин от шефа»", SURPRISE_BOX_CATEGORY, 4500, 6, 0, 0, 0, 58, 1.0,
+             "2–3 блюда кухни дня: горячее, салат и выпечка"),
+        ],
     },
     {
-        "name": "Йогурт греческий 150г",
-        "category": "Молочка",
-        "unit_price": 95.0,
-        "current_stock": 35,
-        "expiry_days_left": 3,
-        "base_demand": 10.0,
-        "weekend_mult": 1.30,
-        "trend": 0.05,
-        "waste_prob": 0.25,
+        "username": "samaldeli",
+        "email": "deli@samalorganic.kz",
+        "organization_name": "Samal Organic Deli",
+        "address": "мкр. Самал-2, 111",
+        "latitude": 43.2335,
+        "longitude": 76.9560,
+        "working_hours": "19:30–22:00",
+        "phone": "+7 727 264 11 11",
+        "products": [
+            ("Филе куриное 1кг", "Мясо", 2900, 14, 2, 10, 0.22, 0, 1.0, "Охлаждённое филе, фермерская птица"),
+            ("Фарш говяжий 500г", "Мясо", 2700, 12, 2, 7, 0.32, 0, 0.5, "Фарш из мраморной говядины"),
+            ("Стейк рибай 300г", "Мясо", 4900, 8, 3, 4, 0.28, 0, 0.3, "Стейк зернового откорма"),
+            ("Котлеты домашние 400г", "Мясо", 2600, 9, 1, 8, 0.20, 50, 0.4, "Котлеты из говядины и индейки"),
+            ("Хумус классический 200г", "Готовые блюда", 1300, 15, 4, 6, 0.18, 0, 0.2, "Нут, тахини, лимон"),
+            ("Смузи ягодный 330мл", "Напитки", 1400, 12, 1, 7, 0.30, 40, 0.33, "Клубника, банан, черника"),
+            ("Сюрприз-бокс «Organic Mix»", SURPRISE_BOX_CATEGORY, 6000, 3, 0, 0, 0, 55, 1.8,
+             "Органические продукты, деликатесы и напитки дня"),
+        ],
     },
     {
-        "name": "Сыр Российский 200г",
-        "category": "Молочка",
-        "unit_price": 240.0,
-        "current_stock": 14,
-        "expiry_days_left": 12,
-        "base_demand": 8.0,
-        "weekend_mult": 1.35,
-        "trend": 0.01,
-        "waste_prob": 0.08,
-    },
-    # Выпечка (4)
-    {
-        "name": "Багет французский",
-        "category": "Выпечка",
-        "unit_price": 85.0,
-        "current_stock": 26,
-        "expiry_days_left": 1,
-        "base_demand": 16.0,
-        "weekend_mult": 1.45,
-        "trend": 0.03,
-        "waste_prob": 0.45,
-    },
-    {
-        "name": "Круассан сливочный",
-        "category": "Выпечка",
-        "unit_price": 110.0,
-        "current_stock": 30,
-        "expiry_days_left": 1,
-        "base_demand": 14.0,
-        "weekend_mult": 1.55,
-        "trend": 0.06,
-        "waste_prob": 0.42,
-    },
-    {
-        "name": "Хлеб Бородинский",
-        "category": "Выпечка",
-        "unit_price": 75.0,
-        "current_stock": 15,
-        "expiry_days_left": 3,
-        "base_demand": 13.0,
-        "weekend_mult": 1.20,
-        "trend": 0.01,
-        "waste_prob": 0.22,
-    },
-    {
-        "name": "Булочка с корицей",
-        "category": "Выпечка",
-        "unit_price": 95.0,
-        "current_stock": 22,
-        "expiry_days_left": 2,
-        "base_demand": 9.0,
-        "weekend_mult": 1.50,
-        "trend": 0.02,
-        "waste_prob": 0.38,
-    },
-    # Овощи (5)
-    {
-        "name": "Томаты черри 250г",
-        "category": "Овощи",
-        "unit_price": 180.0,
-        "current_stock": 20,
-        "expiry_days_left": 4,
-        "base_demand": 11.0,
-        "weekend_mult": 1.35,
-        "trend": 0.04,
-        "waste_prob": 0.24,
-    },
-    {
-        "name": "Огурцы свежие 1кг",
-        "category": "Овощи",
-        "unit_price": 160.0,
-        "current_stock": 16,
-        "expiry_days_left": 5,
-        "base_demand": 14.0,
-        "weekend_mult": 1.30,
-        "trend": 0.02,
-        "waste_prob": 0.20,
-    },
-    {
-        "name": "Салат Айсберг",
-        "category": "Овощи",
-        "unit_price": 145.0,
-        "current_stock": 25,
-        "expiry_days_left": 2,
-        "base_demand": 7.5,
-        "weekend_mult": 1.40,
-        "trend": 0.03,
-        "waste_prob": 0.40,
-    },
-    {
-        "name": "Авокадо Хасс (шт)",
-        "category": "Овощи",
-        "unit_price": 150.0,
-        "current_stock": 12,
-        "expiry_days_left": 4,
-        "base_demand": 9.0,
-        "weekend_mult": 1.45,
-        "trend": 0.05,
-        "waste_prob": 0.25,
-    },
-    {
-        "name": "Перец болгарский 1кг",
-        "category": "Овощи",
-        "unit_price": 230.0,
-        "current_stock": 10,
-        "expiry_days_left": 6,
-        "base_demand": 7.0,
-        "weekend_mult": 1.25,
-        "trend": 0.01,
-        "waste_prob": 0.15,
-    },
-    # Мясо (4)
-    {
-        "name": "Филе куриное 1кг",
-        "category": "Мясо",
-        "unit_price": 390.0,
-        "current_stock": 24,
-        "expiry_days_left": 3,
-        "base_demand": 13.0,
-        "weekend_mult": 1.40,
-        "trend": 0.03,
-        "waste_prob": 0.22,
-    },
-    {
-        "name": "Фарш говяжий 500г",
-        "category": "Мясо",
-        "unit_price": 340.0,
-        "current_stock": 22,
-        "expiry_days_left": 2,
-        "base_demand": 8.0,
-        "weekend_mult": 1.45,
-        "trend": 0.02,
-        "waste_prob": 0.32,
-    },
-    {
-        "name": "Стейк из говядины 300г",
-        "category": "Мясо",
-        "unit_price": 620.0,
-        "current_stock": 14,
-        "expiry_days_left": 2,
-        "base_demand": 4.5,
-        "weekend_mult": 1.65,
-        "trend": 0.04,
-        "waste_prob": 0.28,
-    },
-    {
-        "name": "Котлеты домашние 400г",
-        "category": "Мясо",
-        "unit_price": 280.0,
-        "current_stock": 11,
-        "expiry_days_left": 4,
-        "base_demand": 9.0,
-        "weekend_mult": 1.30,
-        "trend": 0.02,
-        "waste_prob": 0.20,
+        "username": "alataufarm",
+        "email": "farm@alataufresh.kz",
+        "organization_name": "Alatau Fresh Farm",
+        "address": "пр. Райымбека, Алатауский р-н",
+        "latitude": 43.2740,
+        "longitude": 76.8520,
+        "working_hours": "18:00–20:30",
+        "phone": "+7 727 390 20 30",
+        "products": [
+            ("Яблоки Апорт 1кг", "Овощи и фрукты", 900, 25, 6, 12, 0.15, 0, 1.0, "Легендарный алматинский апорт"),
+            ("Курт солёный 200г", "Фермерское", 1200, 20, 30, 6, 0.05, 0, 0.2, "Домашний курт"),
+            ("Мёд горный 500г", "Фермерское", 3500, 10, 180, 3, 0.01, 0, 0.5, "Мёд с предгорий Заилийского Алатау"),
+            ("Яйца куриные С1, 10 шт", "Фермерское", 1100, 18, 5, 10, 0.12, 0, 0.6, "Фермерские яйца"),
+            ("Кумыс 1л", "Напитки", 1600, 12, 2, 6, 0.30, 0, 1.0, "Свежий кумыс"),
+            ("Шубат 1л", "Напитки", 1800, 8, 1, 4, 0.30, 0, 1.0, "Верблюжье молоко"),
+            ("Сюрприз-бокс «Фермерская корзина»", SURPRISE_BOX_CATEGORY, 5500, 4, 0, 0, 0, 55, 3.0,
+             "Сезонные фрукты, молочка и фермерские продукты"),
+        ],
     },
 ]
 
 
+def _generate_history(session, product: Product, base: float, waste_prob: float, days: int, rng) -> None:
+    today = date.today()
+    start_date = today - timedelta(days=days - 1)
+    weekend_mult = float(rng.uniform(1.15, 1.6))
+    trend = float(rng.uniform(0.0, 0.06))
+    rows = []
+    for day_idx in range(days):
+        current_day = start_date + timedelta(days=day_idx)
+        is_weekend = current_day.weekday() >= 5
+        expected = base + trend * (day_idx / 7.0) * 2.0
+        expected *= weekend_mult if is_weekend else (1.15 if current_day.weekday() == 4 else 1.0)
+        sold = max(1, int(round(expected + rng.normal(0.0, max(1.0, base * 0.16)))))
+        waste = 0
+        if rng.random() < waste_prob * (0.65 if is_weekend else 1.15):
+            waste = int(max(1, round(rng.uniform(0.05, 0.24) * sold)))
+        rows.append(
+            SalesHistory(
+                product_id=product.id,
+                date=current_day,
+                quantity_sold=float(sold),
+                waste_quantity=float(waste),
+            )
+        )
+    session.add_all(rows)
+
+
 def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
-    """Populate database with 18 products and 90 days of sales/waste history."""
+    """Populate the database with Almaty demo accounts, catalog, history and bookings."""
     init_db()
     if not force and not is_database_empty():
         return 0
 
     rng = np.random.default_rng(seed)
-    today = date.today()
-    start_date = today - timedelta(days=days - 1)
-
     with session_scope() as session:
         if force:
+            session.query(Booking).delete()
             session.query(SalesHistory).delete()
             session.query(Product).delete()
+            session.query(User).delete()
             session.flush()
 
-        for item in PRODUCT_CATALOG:
-            product = Product(
-                name=item["name"],
-                category=item["category"],
-                unit_price=item["unit_price"],
-                original_price=item["unit_price"],
-                discount_percent=0,
-                current_stock=float(item["current_stock"]),
-                expiry_days_left=int(item["expiry_days_left"]),
+        session.add(
+            User(
+                username=DEMO_ADMIN["username"],
+                email=DEMO_ADMIN["email"],
+                password_hash=hash_password(DEMO_ADMIN["password"]),
+                role=ROLE_ADMIN,
+                organization_name="FoodSave AI Admin",
+                is_verified=True,
             )
-            session.add(product)
+        )
+        buyer = User(
+            username=DEMO_BUYER["username"],
+            email=DEMO_BUYER["email"],
+            password_hash=hash_password(DEMO_BUYER["password"]),
+            role=ROLE_BUYER,
+            organization_name=DEMO_BUYER["organization_name"],
+            phone=DEMO_BUYER["phone"],
+            latitude=43.2385,
+            longitude=76.9455,
+            is_verified=True,
+        )
+        session.add(buyer)
+        session.flush()
+
+        products_by_name: dict[str, Product] = {}
+        for shop_def in SHOPS:
+            shop = User(
+                username=shop_def["username"],
+                email=shop_def["email"],
+                password_hash=hash_password(DEMO_SHOP_PASSWORD),
+                role=ROLE_SHOP,
+                organization_name=shop_def["organization_name"],
+                address=shop_def["address"],
+                latitude=shop_def["latitude"],
+                longitude=shop_def["longitude"],
+                working_hours=shop_def["working_hours"],
+                phone=shop_def["phone"],
+                is_verified=True,
+            )
+            session.add(shop)
             session.flush()
 
-            base = item["base_demand"]
-            weekend_mult = item["weekend_mult"]
-            trend = item["trend"]
-            waste_prob = item["waste_prob"]
-
-            history_rows = []
-            for day_idx in range(days):
-                current_day = start_date + timedelta(days=day_idx)
-                is_weekend = current_day.weekday() >= 5
-                friday_boost = 1.15 if current_day.weekday() == 4 else 1.0
-
-                expected = base + trend * (day_idx / 7.0) * 2.0
-                if is_weekend:
-                    expected *= weekend_mult
-                else:
-                    expected *= friday_boost
-
-                # Add slight cyclical monthly pulse + Poisson/Normal noise
-                noise = rng.normal(0.0, max(1.0, base * 0.16))
-                sold = max(1, int(round(expected + noise)))
-
-                # Waste occurs sporadically, more often on slower weekdays
-                waste = 0
-                effective_prob = waste_prob * (0.65 if is_weekend else 1.15)
-                if rng.random() < effective_prob:
-                    waste = int(max(1, round(rng.uniform(0.05, 0.24) * sold)))
-
-                history_rows.append(
-                    SalesHistory(
-                        product_id=product.id,
-                        date=current_day,
-                        quantity_sold=float(sold),
-                        waste_quantity=float(waste),
-                    )
+            for (name, category, price, stock, expiry, base, waste_prob, discount, weight, desc) in shop_def[
+                "products"
+            ]:
+                is_box = category == SURPRISE_BOX_CATEGORY
+                product = Product(
+                    owner_id=shop.id,
+                    name=name,
+                    category=category,
+                    description=desc,
+                    original_price=float(price),
+                    unit_price=float(round(price * (1 - discount / 100.0))),
+                    discount_percent=int(discount),
+                    current_stock=float(stock),
+                    expiry_days_left=int(expiry),
+                    is_surprise_box=is_box,
+                    unit_weight_kg=float(weight),
                 )
+                session.add(product)
+                session.flush()
+                products_by_name[name] = product
+                if not is_box:
+                    _generate_history(session, product, float(base), float(waste_prob), days, rng)
 
-            session.add_all(history_rows)
+        # Demo bookings for Айда: two picked up earlier, one active for tonight.
+        now = datetime.now()
+        demo_bookings = [
+            ("Круассан сливочный", 3, BOOKING_COMPLETED, "3184", 6),
+            ("Сюрприз-бокс «Свежие продукты»", 1, BOOKING_COMPLETED, "7720", 2),
+            ("Сюрприз-бокс «Ужин от шефа»", 1, BOOKING_ACTIVE, "4829", 0),
+        ]
+        eco_points = 0
+        for name, qty, status, code, days_ago in demo_bookings:
+            p = products_by_name[name]
+            created = now - timedelta(days=days_ago, hours=2)
+            session.add(
+                Booking(
+                    buyer_id=buyer.id,
+                    product_id=p.id,
+                    shop_id=p.owner_id,
+                    quantity=qty,
+                    total_price=round(p.unit_price * qty),
+                    original_total=round(p.original_price * qty),
+                    pickup_code=code,
+                    status=status,
+                    created_at=created,
+                    completed_at=created + timedelta(hours=3) if status == BOOKING_COMPLETED else None,
+                )
+            )
+            if status == BOOKING_COMPLETED:
+                eco_points += ECO_POINTS_PER_ORDER + int(round(p.unit_weight_kg * qty * ECO_POINTS_PER_KG))
+            else:
+                p.current_stock = max(0.0, p.current_stock - qty)
+        buyer.eco_points = eco_points
 
-    return len(PRODUCT_CATALOG)
+    return sum(len(s["products"]) for s in SHOPS)
 
 
 def seed_if_empty() -> bool:
@@ -294,4 +308,4 @@ def seed_if_empty() -> bool:
 
 if __name__ == "__main__":
     count = seed_database(days=90, force=True)
-    print(f"База данных успешно заполнена: {count} товаров и история продаж за 90 дней.")
+    print(f"База заполнена: 5 заведений Алматы, {count} товаров, история продаж за 90 дней.")
