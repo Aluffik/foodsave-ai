@@ -72,9 +72,14 @@ def get_database_url() -> str:
 DATABASE_URL = get_database_url()
 _IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
+connect_args = (
+    {"check_same_thread": False}
+    if _IS_SQLITE
+    else {"prepare_threshold": None}
+)
 engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False} if _IS_SQLITE else {},
+   DATABASE_URL,
+    connect_args=connect_args,
     pool_pre_ping=True,
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
