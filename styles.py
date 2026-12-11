@@ -109,11 +109,13 @@ PRIMARY = SKY
 BLUE = LEAF
 RED = APPLE
 
-ROLE_LABELS = {"admin": ("Администратор", "neutral"), "shop": ("Партнёр", "success"), "buyer": ("Покупатель", "info")}
+ROLE_LABELS = {"admin": ("Администратор", "neutral"), "shop": ("Партнёр", "success"), "buyer": ("Покупатель", "info"),
+               "charity": ("Фонд", "warning")}
 STATUS_LABELS = {
     "active": ("Ждёт вас", "warning"),
     "completed": ("Выдан", "success"),
     "cancelled": ("Отменён", "neutral"),
+    "no_show": ("Не забран", "danger"),
 }
 RISK_TONES = {"Высокий": "danger", "Средний": "warning", "Низкий": "success"}
 
@@ -965,14 +967,18 @@ def ticket(booking: dict[str, Any]) -> str:
             f'<a href="https://www.google.com/maps/dir/?api=1&destination={lat},{lon}" target="_blank" rel="noopener">Google Maps</a></div>'
         )
     saved_row = f"<dt>{esc(t('Экономия'))}</dt><dd class='num'>{fmt_kzt(saved)}</dd>" if saved > 0 else ""
+    free = bool(booking.get("free"))  # a donation ticket: nothing to pay
+    pay_row = (f"<dt>{esc(t('Стоимость'))}</dt><dd><b>{esc(t('Бесплатно'))}</b></dd>" if free
+               else f"<dt>{esc(t('К оплате'))}</dt><dd class='num'><b>{fmt_kzt(booking.get('total_price'))}</b></dd>{saved_row}")
+    eyebrow = t("Талон пожертвования") if free else t("Талон самовывоза")
     return (
         f'<div class="fs-ticket{done}"><div class="fs-ticket-main">'
-        f'<div class="fs-ticket-eyebrow">{esc(t("Талон самовывоза"))}</div>'
+        f'<div class="fs-ticket-eyebrow">{esc(eyebrow)}</div>'
         f'<div class="fs-ticket-shop">{esc(booking.get("shop_name"))}</div>'
         f'<div class="fs-ticket-item">{int(booking.get("quantity", 1))} × {esc(booking.get("product_name"))}</div>'
         f'<dl class="fs-ticket-grid"><dt>{esc(t("Адрес"))}</dt><dd>{esc(t("{0}, Алматы", booking.get("shop_address")))}</dd>'
         f'<dt>{esc(t("Выдача"))}</dt><dd>{esc(booking.get("shop_hours") or "—")}</dd>'
-        f"<dt>{esc(t('К оплате'))}</dt><dd class='num'><b>{fmt_kzt(booking.get('total_price'))}</b></dd>{saved_row}</dl>"
+        f"{pay_row}</dl>"
         f"{links}</div>"
         f'<div class="fs-ticket-stub"><div class="fs-code-label">{esc(t("Код выдачи"))}</div>'
         f'<div class="fs-code">{esc(short_code(booking.get("display_code")))}</div>{status_badge(status)}</div></div>'

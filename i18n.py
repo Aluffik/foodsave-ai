@@ -66,10 +66,10 @@ def missing_translations() -> list[str]:
 # formatted label of the current choice, so after a language switch we re-assign the value, which
 # makes Streamlit push it to the frontend again with the new label.
 REFRESH_KEYS = (
-    "nav_shop", "nav_buyer", "nav_admin",                      # sidebar navigation (radio)
+    "nav_shop", "nav_buyer", "nav_admin", "nav_charity",                      # sidebar navigation (radio)
     "f_shop", "f_sort", "f_cats", "f_free",                     # marketplace filters
     "reg_role", "reg_district", "profile_district",             # sign-up / venue profile
-    "inv_risk", "bk_status", "adm_role", "adm_bk", "vision_src", "lg_period",  # segmented controls
+    "inv_risk", "bk_status", "adm_role", "adm_bk", "vision_src", "lg_period", "heat_period", "heat_layer",  # segmented controls
 )
 
 
@@ -120,6 +120,11 @@ def t_action(text: str) -> str:
 _MSG_PATTERNS = [
     (re.compile(r"^Недостаточно товара: осталось (\d+) шт\.$"), "Недостаточно товара: осталось {0} шт."),
     (re.compile(r"^Активная бронь с кодом (.+) не найдена\.$"), "Активная бронь с кодом {0} не найдена."),
+    (re.compile(r"^Пожертвование с кодом (.+) не найдено\.$"), "Пожертвование с кодом {0} не найдено."),
+    (re.compile(r"^Бронирование приостановлено из-за неявок до (.+)\.$"), "Бронирование приостановлено из-за неявок до {0}."),
+    (re.compile(r"^Лимит активных броней для вашего уровня надёжности: (\d+)\. Заберите или отмените текущую бронь\.$"),
+     "Лимит активных броней для вашего уровня надёжности: {0}. Заберите или отмените текущую бронь."),
+    (re.compile(r"^Лимит сюрприз-боксов для вашего уровня надёжности: (\d+)\.$"), "Лимит сюрприз-боксов для вашего уровня надёжности: {0}."),
     (re.compile(r"^Товар '(.+)' уже существует\.$"), "Товар '{0}' уже существует."),
     (re.compile(r"^Товар '(.+)' не найден\.$"), "Товар '{0}' не найден."),
     (re.compile(r"^В CSV отсутствуют обязательные колонки: (.+)$"), "В CSV отсутствуют обязательные колонки: {0}"),

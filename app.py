@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import secrets
 
@@ -24,8 +24,10 @@ from database import (
     BOOKING_ACTIVE,
     BOOKING_CANCELLED,
     BOOKING_COMPLETED,
+    BOOKING_NO_SHOW,
     ROLE_ADMIN,
     ROLE_BUYER,
+    ROLE_CHARITY,
     ROLE_SHOP,
     add_new_product,
     apply_smart_auto_discounts,
@@ -82,10 +84,24 @@ from geo_utils import (
     google_maps_route_url,
 )
 from ml_model import build_inventory_forecast_df, clear_forecast_cache
-from seed_data import SHOPS, seed_database, seed_if_empty
+from seed_data import SHOPS, ensure_demo_charities, seed_database, seed_if_empty
 from dietary import ALLERGEN_CODES, ALLERGENS, parse_allergens
 from vision import analyze_product_photo, empty_draft, prepare_image
 from last_call import DEMO_TIME, HOT_MINUTES, almaty_now, build_feed, demo_now, fmt_duration
+from esg import PERIODS as ESG_PERIOD_LABELS, certificate_pdf, parse_certificate, partner_url, public_base_url, qr_png, sticker_pdf
+from esg import report_for as esg_report_for, shop_esg as esg_shop
+from heatmap import GAP_KM as HEAT_GAP_KM, TARGET_PER_100K as HEAT_TARGET, summary as heat_summary
+from antifraud import (METHOD_MD as FRAUD_METHOD_MD, SEVERITY_LABELS as FRAUD_SEVERITY_LABELS, block_users as fraud_block,
+                       cancel_active_bookings as fraud_cancel_bookings, decide as fraud_decide, detect as fraud_detect,
+                       reopen as fraud_reopen, reset_discount as fraud_reset_discount, risk_scores as fraud_risk_scores)
+from reliability import (all_buyers as reliability_all_buyers, buyer_reliability, can_mark_no_show,
+                         forgive as reliability_forgive, mark_no_show, process_no_shows)
+from donations import (CHARITY_KINDS as DONATION_CHARITY_KINDS, HOLD_HOURS as DONATION_HOLD_HOURS,
+                       OFFER_HOURS as DONATION_OFFER_HOURS, PICKUP_RADIUS_KM as DONATION_RADIUS_KM,
+                       STATUS_LABELS as DONATION_STATUS_LABELS, accept_donation, act_pdf as donation_act_pdf,
+                       available_for_charity, cancel_donation, complete_donation_by_code, donation_summary,
+                       donations_df, offer_donation, process_donations, release_donation,
+                       report_csv as donation_report_csv)
 from forecast_context import days_to_ramadan, next_ramadan, overall_factor, sunset, week_context
 from eco_league import (DISTRICTS, assign_district, buyer_contribution, greenest, league_table, month_bounds,
                         personal_challenges, rescues, season_bounds, season_challenge)
@@ -146,6 +162,13 @@ SHOP_PAGES = [
     "FoodSave Assistant",
     "Ввод данных",
     "Профиль заведения",
+    "ESG и наклейка",
+    "Пожертвования",
+]
+CHARITY_PAGES = [
+    "Доступные пожертвования",
+    "Мои получения",
+    "Профиль организации",
 ]
 BUYER_PAGES = [
     "Витрина скидок",
@@ -161,6 +184,8 @@ ADMIN_PAGES = [
     "Партнёры и пользователи",
     "Бронирования и транзакции",
     "ML и отчёты",
+    "Антифрод",
+    "Тепловая карта",
 ]
 CATEGORIES = [
     "Выпечка",
@@ -181,7 +206,9 @@ CATEGORIES = [
 @st.cache_resource(show_spinner="FoodSave AI…")
 def _bootstrap() -> bool:
     init_db()
-    return seed_if_empty()
+    seeded = seed_if_empty()
+    ensure_demo_charities()
+    return seeded
 
 
 def _reset_user_state() -> None:
@@ -331,6 +358,8 @@ def render_sidebar(user: dict | None) -> str | None:
                 meta = t('Верифицировано') if user["is_verified"] else t('Ожидает верификации')
             elif user["role"] == ROLE_BUYER:
                 meta = t('{0} эко-баллов', user['eco_points'])
+            elif user["role"] == ROLE_CHARITY:
+                meta = t('Верифицировано') if user["is_verified"] else t('Ожидает верификации')
             else:
                 meta = t('Доступ ко всему городу')
             render_html(
@@ -338,7 +367,8 @@ def render_sidebar(user: dict | None) -> str | None:
                 f'<div class="fs-user-meta">{role_badge(user["role"])}&nbsp; {esc(meta)}</div></div>'
                 f'<div class="fs-nav-label">{esc(t("Разделы"))}</div>'
             )
-            pages = {ROLE_SHOP: SHOP_PAGES, ROLE_BUYER: BUYER_PAGES, ROLE_ADMIN: ADMIN_PAGES}[user["role"]]
+            pages = {ROLE_SHOP: SHOP_PAGES, ROLE_BUYER: BUYER_PAGES, ROLE_ADMIN: ADMIN_PAGES,
+                     ROLE_CHARITY: CHARITY_PAGES}[user["role"]]
             nav_key = f"nav_{user['role']}"
             if st.session_state.get(nav_key) not in pages:
                 st.session_state[nav_key] = pages[0]
@@ -363,6 +393,7 @@ def render_sidebar(user: dict | None) -> str | None:
                 key="demo_shop_btn",
             )
             st.button(t('Покупатель «Айда»'), on_click=demo_login, args=("aida",), width="stretch", key="demo_buyer_btn")
+            st.button(t('Фонд «Мейірім»'), on_click=demo_login, args=("meyirim",), width="stretch", key="demo_charity_btn")
             st.button(t('Администратор'), on_click=demo_login, args=("admin",), width="stretch", key="demo_admin_btn")
 
         if user and user["role"] in (ROLE_SHOP, ROLE_BUYER):
@@ -412,11 +443,13 @@ def render_auth_screen() -> None:
                         st.rerun()
         with tab_register:
             role_label = st.radio(
-                t('Кто вы?'), ["Покупатель", "Заведение-партнёр"], horizontal=True, key="reg_role", format_func=tl
+                t('Кто вы?'), ["Покупатель", "Заведение-партнёр", "Фонд / фудбанк"], horizontal=True, key="reg_role",
+                format_func=tl,
             )
+            is_charity = role_label == "Фонд / фудбанк"
             is_shop = role_label == "Заведение-партнёр"
             preset = None
-            if is_shop:
+            if is_shop or is_charity:
                 preset = st.selectbox(
                     t('Район Алматы (для координат на карте)'), list(ALMATY_DISTRICTS), key="reg_district",
                     format_func=tl,
@@ -428,19 +461,24 @@ def render_auth_screen() -> None:
                 c3, c4 = st.columns(2)
                 pwd = c3.text_input(t('Пароль (мин. 6 символов)'), type="password")
                 pwd2 = c4.text_input(t('Повторите пароль'), type="password")
-                org = address = hours = phone = None
+                org = address = hours = phone = kind = None
                 lat = lon = None
-                if is_shop:
-                    org = st.text_input(t('Название заведения'), placeholder=t('Например: Coffee Boom Абая'))
+                if is_charity:
+                    kind = st.selectbox(t('Тип организации'), DONATION_CHARITY_KINDS, format_func=tl)
+                if is_shop or is_charity:
+                    org = st.text_input(t('Название заведения') if is_shop else t('Название организации'),
+                                        placeholder=t('Например: Coffee Boom Абая') if is_shop else t('Например: фонд «Мейірім»'))
                     address = st.text_input(t('Адрес в Алматы'), placeholder=t('пр. Абая, 10'))
                     d_lat, d_lon = ALMATY_DISTRICTS[preset]
                     c5, c6 = st.columns(2)
                     lat = c5.number_input(t('Широта'), value=d_lat, format="%.4f", min_value=43.0, max_value=43.5)
                     lon = c6.number_input(t('Долгота'), value=d_lon, format="%.4f", min_value=76.6, max_value=77.2)
                     c7, c8 = st.columns(2)
-                    hours = c7.text_input(t('Часы вечерней выдачи'), value="19:00–21:00")
+                    hours = c7.text_input(t('Часы вечерней выдачи') if is_shop else t('Часы приёма'),
+                                          value="19:00–21:00" if is_shop else "09:00–21:00")
                     phone = c8.text_input(t('Телефон'), placeholder="+7 7xx xxx xx xx")
-                    st.caption(t('После регистрации заведение появится на витрине после верификации администратором.'))
+                    st.caption(t('После регистрации заведение появится на витрине после верификации администратором.') if is_shop
+                               else t('Пожертвования станут доступны после проверки организации администратором.'))
                 if st.form_submit_button(t('Создать аккаунт'), type="primary", width="stretch"):
                     if pwd != pwd2:
                         st.error(t('Пароли не совпадают.'))
@@ -450,7 +488,8 @@ def render_auth_screen() -> None:
                                 username=username,
                                 email=email,
                                 password=pwd,
-                                role=ROLE_SHOP if is_shop else ROLE_BUYER,
+                                role=ROLE_SHOP if is_shop else (ROLE_CHARITY if is_charity else ROLE_BUYER),
+                                charity_kind=kind,
                                 organization_name=org,
                                 address=address,
                                 latitude=lat,
@@ -468,6 +507,7 @@ def render_auth_screen() -> None:
         demos = [
             ("", t('Партнёр'), t('FreshBakery Dostyk: запасы, ML-прогноз, Magic Box, выдача по коду'), "freshbakery"),
             ("", t('Покупатель'), t('Айда: витрина скидок, карта Алматы, талоны брони, ИИ-Шеф'), "aida"),
+            ("", t('Фонд'), t('Столовая «Мейірім»: бесплатные остатки рядом, код получения, акты передачи'), "meyirim"),
             ("", t('Администратор'), t('Аналитика города, верификация заведений, отчёты CSV'), "admin"),
         ]
         for _, title, text, username in demos:
@@ -1083,9 +1123,20 @@ def shop_bookings(user: dict) -> None:
     if active.empty:
         empty_state("hint", t('Броней пока нет'), t('Как только кто-то забронирует товар, он появится здесь. Обычно это ближе к вечеру.'))
     for _, b in active.iterrows():
-        c1, c2, c3, c4, c5 = st.columns([1.1, 2.6, 1.3, 1, 1], vertical_alignment="center")
+        c1, c2, c3, c4, c5, c6 = st.columns([1.1, 2.6, 1.1, 1, 1, 1.1], vertical_alignment="center")
         c1.markdown(f"### {b['display_code']}")
+        rel = buyer_reliability(int(b["buyer_id"]))
         c2.markdown(f"**{b['quantity']} × {b['product_name']}**  \n{b['buyer_name']} · {_ts(b['created_at'])}")
+        c2.markdown(badge(t('надёжность {0}', rel["score"]), REL_TONES[rel["level"]]), unsafe_allow_html=True)
+        if can_mark_no_show(b["created_at"], user.get("working_hours")) and c6.button(
+                t('Не пришёл'), key=f"noshow_{b['id']}", width="stretch",
+                help=t('Закрыть бронь как неявку: товар вернётся на витрину, надёжность покупателя снизится')):
+            try:
+                mark_no_show(int(b["id"]), user["id"])
+                st.toast(t('Бронь {0} закрыта как неявка', b['display_code']))
+                st.rerun()
+            except ValueError as exc:
+                st.error(t_msg(str(exc)))
         c3.markdown(f"**{fmt_kzt(b['total_price'])}**")
         if c4.button(t('Выдать'), key=f"give_{b['id']}", type="primary", width="stretch"):
             st.session_state.pickup_result = complete_booking_by_code(user["id"], b["pickup_code"])
@@ -1100,7 +1151,8 @@ def shop_bookings(user: dict) -> None:
         with st.expander(t('История выдачи ({0})', len(history))):
             view = history[["display_code", "product_name", "quantity", "total_price", "buyer_name", "status",
                             "created_at"]].copy()
-            view["status"] = view["status"].map({BOOKING_COMPLETED: t('Выдан'), BOOKING_CANCELLED: t('Отменён')})
+            view["status"] = view["status"].map({BOOKING_COMPLETED: t('Выдан'), BOOKING_CANCELLED: t('Отменён'),
+                                                 BOOKING_NO_SHOW: t('Не забран')})
             st.dataframe(
                 view, hide_index=True, width="stretch",
                 column_config={
@@ -1369,6 +1421,366 @@ def shop_profile(user: dict) -> None:
     _reviews_block(user["id"], limit=50)
 
 
+
+ESG_PERIODS = ["Y", "T", "C"]
+
+
+def _esg_kpis(rep: dict) -> None:
+    kpi_row([
+        ("", t('Спасено еды'), t('{0} кг', fmt_num(rep["kg_total"], 1)),
+         t('в т. ч. фондам {0} кг', fmt_num(rep["donated_kg"], 1)) if rep["donated_kg"] else t('≈ {0} порций', rep["meals"]), "success"),
+        ("", t('CO₂ предотвращено'), t('{0} кг', fmt_num(rep["co2"], 1)), t('2,5 кг CO₂-экв. на 1 кг'), "info"),
+        ("", t('Заказов выдано'), str(rep["orders"]), t('{0} покупателей · {1} боксов', rep["buyers"], rep["boxes"]), "neutral"),
+        ("", t('Выручка со спасённого'), fmt_kzt(rep["revenue_kzt"]), t('экономия покупателей {0}', fmt_kzt(rep["buyer_savings_kzt"])), "neutral"),
+    ])
+
+
+def _esg_level(rep: dict) -> str:
+    if rep["next_level"]:
+        done = rep["kg"] / (rep["kg"] + rep["next_need_kg"]) * 100 if rep["kg"] + rep["next_need_kg"] else 0
+        nxt = t('До уровня «{0}» — ещё {1} кг', t(rep["next_level"]), fmt_num(rep["next_need_kg"], 1))
+    else:
+        done, nxt = 100, t('Высший уровень программы')
+    return (f"<div class='fs-card' style='padding:16px 18px'><div class='fs-kpi-label'>{esc(t('Уровень партнёра'))}</div>"
+            f"<div class='fs-kpi-value'>{esc(t(rep['level']))}</div>"
+            f"<div class='fs-level'><div style='width:{int(done)}%'></div></div>"
+            f"<div style='color:var(--muted);font-size:.82rem;margin-top:6px'>{esc(nxt)}</div></div>")
+
+
+def shop_esg_page(user: dict) -> None:
+    section(t('ESG-отчёт и наклейка Eco Partner'),
+            t('Сертификат для отчётности, сайта и инвесторов, наклейка с QR-кодом — на дверь заведения'))
+    kind = st.segmented_control(t('Период'), ESG_PERIODS, default="Y", key="esg_period",
+                                format_func=lambda k: t(ESG_PERIOD_LABELS[k])) or "Y"
+    rep, cert = esg_report_for(user["id"], kind, almaty_now().date())
+    _esg_kpis(rep)
+    c1, c2 = st.columns([1.2, 1], gap="large")
+    with c1:
+        render_html(_esg_level(rep))
+        facts = []
+        if rep["waste_rate_pct"] is not None:
+            facts.append(t('Доля списаний: {0}%', fmt_num(rep["waste_rate_pct"], 1)))
+        if rep["reviews"]:
+            facts.append(t('Рейтинг: {0} из 5, отзывов: {1}', fmt_num(rep["rating"], 1), rep["reviews"]))
+        if rep["district_rank"]:
+            facts.append(t('{0}: {1} место в эко-лиге', tl(rep["district"]), rep["district_rank"]))
+        if facts:
+            st.caption(" · ".join(facts))
+        st.caption(t('Методика: вес — по весу единицы товара, который вы указали, для выданных заказов FoodSave. CO₂ — оценка FAO (2,5 кг CO₂-экв. на 1 кг пищевых отходов), порция — 0,42 кг.'))
+    with c2:
+        st.markdown(t('**Скачать**'))
+        if not user.get("is_verified"):
+            st.info(t('Сертификат и наклейка доступны после проверки заведения администратором.'))
+        else:
+            try:
+                st.download_button(t('ESG-сертификат (PDF, A4)'), certificate_pdf(rep, cert, t, almaty_now().date()),
+                                   f"FoodSave_ESG_{cert}.pdf", "application/pdf", type="primary", width="stretch",
+                                   key="dl_cert")
+                st.download_button(t('Наклейка на дверь (PDF, A6)'), sticker_pdf(rep, t),
+                                   f"FoodSave_Eco_Partner_{user['id']}.pdf", "application/pdf", width="stretch",
+                                   key="dl_sticker")
+            except RuntimeError as exc:
+                st.error(t_msg(str(exc)))
+            st.download_button(t('QR-код (PNG)'), qr_png(partner_url(user["id"])), f"FoodSave_QR_{user['id']}.png",
+                               "image/png", width="stretch", key="dl_qr")
+            st.caption(t('Номер сертификата: {0}', cert))
+    st.divider()
+    q1, q2 = st.columns([1, 3], gap="large", vertical_alignment="center")
+    with q1:
+        st.image(qr_png(partner_url(user["id"]), scale=6), width=150)
+    with q2:
+        st.markdown(t('**QR-код ведёт на публичную страницу заведения**'))
+        st.code(partner_url(user["id"]), language=None)
+        if "localhost" in public_base_url() or "127.0.0.1" in public_base_url():
+            st.caption(t('Сейчас адрес локальный — телефон покупателя его не откроет. Перед печатью укажите публичный адрес приложения в FOODSAVE_PUBLIC_URL (переменная окружения или st.secrets).'))
+        else:
+            st.caption(t('Покупатель увидит рейтинг, спасённые килограммы и сегодняшние предложения, а по QR сертификата — проверит его подлинность.'))
+
+
+def public_partner_page(user: dict | None) -> None:
+    """Public venue page opened from a QR code: ?partner=<id>[&cert=<number>]."""
+    try:
+        shop_id = int(str(st.query_params.get("partner", "")).strip())
+    except ValueError:
+        shop_id = -1
+    cert_id = str(st.query_params.get("cert", "") or "").strip()
+    shop = next((s for s in get_shops(verified_only=False) if int(s["id"]) == shop_id), None)
+
+    def back_button(label: str) -> None:
+        if st.button(label, type="primary", key="public_back"):
+            for k in ("partner", "cert"):
+                if k in st.query_params:
+                    del st.query_params[k]
+            st.rerun()
+
+    if not shop:
+        empty_state("hint", t('Заведение не найдено'), t('Возможно, ссылка устарела или заведение больше не работает с FoodSave.'))
+        back_button(t('Открыть FoodSave'))
+        return
+    today = almaty_now().date()
+    info = parse_certificate(cert_id) if cert_id else None
+    if info and info["valid"] and info["shop_id"] == shop_id:
+        rep = esg_shop(shop_id, info["start"], info["end"])
+    else:
+        rep, _ = esg_report_for(shop_id, "Y", today)
+    chips = [x for x in (shop.get("address"), t('Выдача {0}', shop.get("working_hours")) if shop.get("working_hours") else "",
+                         t(rep["level"])) if x]
+    hero(shop.get("organization_name") or shop["display_name"],
+         t('Партнёр FoodSave AI: продаёт остатки дня со скидкой, чтобы еда не попала в мусор.'),
+         "", chips=chips, eyebrow="ECO PARTNER · FOODSAVE" if shop.get("is_verified") else "FOODSAVE")
+    if cert_id:
+        if info and info["valid"] and info["shop_id"] == shop_id:
+            st.success(t('Сертификат № {0} подлинный. Ниже — данные платформы за период {1} — {2}; сверьте их с документом.',
+                         cert_id, info["start"].strftime("%d.%m.%Y"), info["end"].strftime("%d.%m.%Y")))
+        else:
+            st.error(t('Сертификат № {0} не найден или изменён — данные в документе не подтверждены платформой.', cert_id))
+    _esg_kpis(rep)
+    if shop.get("reviews_count"):
+        st.caption(t('Рейтинг: {0} из 5, отзывов: {1}', fmt_num(shop["rating"], 1), shop["reviews_count"]))
+    section(t('Сегодня со скидкой'))
+    market = get_marketplace_df()
+    mine = market[market["shop_id"] == shop_id] if not market.empty else market
+    if mine.empty:
+        empty_state("hint", t('Сейчас предложений нет'), t('Загляните вечером — после 18:00 появляются боксы и скидки.'))
+    else:
+        cols = st.columns(3)
+        for i, (_, r) in enumerate(mine.sort_values("discount_percent", ascending=False).head(6).iterrows()):
+            with cols[i % 3], st.container(border=True, key=f"pub_card_{r['id']}"):
+                render_html(product_card(r.to_dict()))
+    back_button(t('Перейти в приложение') if user else t('Войти и забронировать'))
+
+
+
+DONATION_CATEGORIES = CATEGORIES + ["Сюрприз-бокс"]
+
+
+def _donation_status(status: str) -> str:
+    tone = {"offered": "warning", "accepted": "info", "handed": "success"}.get(status, "neutral")
+    return badge(t(DONATION_STATUS_LABELS.get(status, status)), tone)
+
+
+def _donation_tags(r: dict) -> str:
+    tags = [t('Халал')] if r.get("is_halal") else []
+    if r.get("allergens"):
+        tags.append(t('Аллергены: {0}', ", ".join(allergen_label(a) for a in r["allergens"])))
+    return " · ".join(tags)
+
+
+def _act_download(row: dict, key: str) -> None:
+    try:
+        st.download_button(t('Акт {0} (PDF)', row["act_number"]), donation_act_pdf(row, t),
+                           f"FoodSave_act_{row['act_number']}.pdf", "application/pdf", key=key, width="stretch")
+    except (ValueError, RuntimeError) as exc:
+        st.error(t_msg(str(exc)))
+
+
+def _donation_kpis(summ: dict, who: str) -> None:
+    kpi_row([
+        ("", t('Передано еды'), t('{0} кг', fmt_num(summ["kg"], 1)), t('≈ {0} порций', summ["meals"]), "success"),
+        ("", t('Стоимость для учёта'), fmt_kzt(summ["value_kzt"]), t('по базовой цене без скидки'), "neutral"),
+        ("", t('CO₂ предотвращено'), t('{0} кг', fmt_num(summ["co2"], 1)), t('2,5 кг CO₂-экв. на 1 кг'), "info"),
+        ("", t('Актов передачи'), str(summ["count"]), who, "neutral"),
+    ])
+
+
+def _donation_history(df: pd.DataFrame, key: str, partner_col: str) -> None:
+    handed = df[df["status"] == "handed"] if not df.empty else df
+    if handed.empty:
+        empty_state("hint", t('Передач пока не было'), t('Здесь появятся акты, когда еду заберут по коду.'))
+        return
+    view = handed.assign(category=handed["category"].map(tl))
+    st.dataframe(
+        view[["act_number", "handed_at", partner_col, "product_name", "category", "quantity", "weight_kg", "value_kzt"]],
+        hide_index=True, width="stretch",
+        column_config={
+            "act_number": t('Акт'), "handed_at": st.column_config.DatetimeColumn(t('Передано'), format="DD.MM.YYYY HH:mm"),
+            partner_col: t('Организация') if partner_col == "charity_name" else t('Заведение'),
+            "product_name": t('Товар'), "category": t('Категория'), "quantity": t('Кол-во'),
+            "weight_kg": st.column_config.NumberColumn(t('Вес, кг'), format="%.2f"),
+            "value_kzt": st.column_config.NumberColumn(t('Стоимость, ₸'), format="localized"),
+        },
+    )
+    c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
+    rows = handed.to_dict("records")
+    pick = c1.selectbox(t('Акт приёма-передачи'), range(len(rows)), key=f"{key}_act_pick",
+                        format_func=lambda i: f"{rows[i]['act_number']} · {rows[i]['product_name']} · {rows[i]['handed_at']:%d.%m.%Y}")
+    with c2:
+        _act_download(rows[pick], f"{key}_act_dl")
+    st.download_button(t('Отчёт для бухгалтерии (CSV)'), donation_report_csv(df, t), f"FoodSave_donations_{key}.csv",
+                       "text/csv", key=f"{key}_csv")
+
+
+def shop_donations(user: dict) -> None:
+    section(t('Пожертвования фондам'), t('Непроданное — фондам, фудбанкам и социальным столовым Алматы, бесплатно и с актом'))
+    if res := st.session_state.pop("donation_handed", None):
+        st.success(t('Передано {0}: {1} × {2} — акт {3} готов', res["charity_name"], fmt_num(res["quantity"]), res["product_name"], res["act_number"]))
+    if not user.get("is_verified"):
+        st.info(t('Пожертвования доступны после верификации заведения.'))
+        return
+    auto = st.toggle(t('Автоматически предлагать остатки фондам'), value=bool(user.get("auto_donate")), key="auto_donate_toggle",
+                     help=t('После окончания вечерней выдачи товары с последним днём срока годности уходят фондам поблизости'))
+    if auto != bool(user.get("auto_donate")):
+        update_shop_profile(user["id"], auto_donate=auto)
+        st.toast(t('Автопожертвование включено') if auto else t('Автопожертвование выключено'))
+        st.rerun()
+    st.caption(t('Передавайте только продукты в пределах срока годности. Предложение видят проверенные организации в радиусе {0} км; если его не заберут за {1} ч, товар вернётся в остаток.', int(DONATION_RADIUS_KM), DONATION_OFFER_HOURS))
+
+    df = donations_df(shop_id=user["id"])
+    _donation_kpis(donation_summary(shop_id=user["id"]), t('за всё время'))
+
+    c1, c2 = st.columns(2, gap="large")
+    with c1:
+        products = get_all_products_df(owner_id=user["id"])
+        products = products[(products["current_stock"] >= 1) & (products["expiry_days_left"] >= 0)] if not products.empty else products
+        with st.form("donate_form", clear_on_submit=True):
+            st.markdown(t('**Предложить фондам**'))
+            if products.empty:
+                st.caption(t('Нет товаров в остатке.'))
+            options = products.to_dict("records")
+            idx = st.selectbox(t('Товар'), range(len(options)), format_func=lambda i: t('{0} · остаток {1} · срок {2} дн.', options[i]["name"], fmt_num(options[i]["current_stock"]), options[i]["expiry_days_left"])) if options else None
+            qty = st.number_input(t('Количество'), min_value=1, value=1, step=1)
+            if st.form_submit_button(t('Предложить'), type="primary", width="stretch", disabled=not options):
+                try:
+                    off = offer_donation(user["id"], int(options[idx]["id"]), qty)
+                    st.toast(t('«{0}» предложен фондам', off["product_name"]))
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(t_msg(str(exc)))
+    with c2:
+        with st.form("donation_code_form", clear_on_submit=True):
+            st.markdown(t('**Передача по коду**'))
+            code = st.text_input(t('Код организации'), placeholder=t('#FS-4829 или 4829'), max_chars=12)
+            if st.form_submit_button(t('Подтвердить передачу'), type="primary", width="stretch"):
+                try:
+                    st.session_state.donation_handed = complete_donation_by_code(user["id"], code)
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(t_msg(str(exc)))
+
+    section(t('Текущие предложения'))
+    live = df[df["status"].isin(["offered", "accepted"])] if not df.empty else df
+    if live.empty:
+        empty_state("hint", t('Открытых предложений нет'), t('Предложите остатки вручную или включите автопожертвование.'))
+    for r in live.to_dict("records"):
+        a, b, c = st.columns([2.6, 2, 1], vertical_alignment="center")
+        a.markdown(f"**{fmt_num(r['quantity'])} × {r['product_name']}**  \n"
+                   + t('{0} кг · {1} · до {2}', fmt_num(r["weight_kg"], 1), fmt_kzt(r["value_kzt"]), f"{r['expires_at']:%d.%m %H:%M}")
+                   + (" · " + t('авто') if r["source"] == "auto" else ""))
+        with b:
+            render_html(_donation_status(r["status"]))
+            if r["status"] == "accepted":
+                st.caption(t('{0} · {1} · назовут код при получении', r["charity_name"], r["charity_phone"] or "—"))
+        if r["status"] == "offered" and c.button(t('Отменить'), key=f"don_cancel_{r['id']}", width="stretch"):
+            try:
+                cancel_donation(r["id"], user["id"])
+                st.rerun()
+            except ValueError as exc:
+                st.error(t_msg(str(exc)))
+    section(t('История и акты'))
+    _donation_history(df, f"shop{user['id']}", "charity_name")
+
+
+def charity_offers(user: dict) -> None:
+    hero(t('Пожертвования рядом'), t('Заведения Алматы отдают непроданную еду бесплатно. Кто первым нажмёт «Заберём», тот и получает код.'),
+         chips=[t(user.get("charity_kind") or "Организация"), t('радиус {0} км', int(DONATION_RADIUS_KM))])
+    if not user.get("is_verified"):
+        st.info(t('Принимать пожертвования можно после проверки организации администратором.'))
+        return
+    if err := st.session_state.pop("donation_error", None):
+        st.warning(err)
+    if res := st.session_state.pop("donation_accepted", None):
+        st.success(t('Забронировано: {0} × {1} в {2}. Код {3} — назовите его при получении.', fmt_num(res["quantity"]), res["product_name"], res["shop_name"], res["display_code"]))
+    offers = available_for_charity(user["id"])
+    if not offers:
+        empty_state("hint", t('Сейчас предложений нет'), t('Загляните вечером — после 18:00 появляются боксы и скидки.'))
+        return
+    cols = st.columns(3)
+    now = datetime.now()
+    for i, r in enumerate(offers):
+        with cols[i % 3], st.container(border=True, key=f"don_offer_{r['id']}"):
+            left = max(0, int((r["expires_at"] - now).total_seconds() // 60))
+            dist = t('{0} км', fmt_num(r["distance_km"], 1)) if r["distance_km"] is not None else ""
+            render_html(
+                f"<div class='fs-kpi-label'>{esc(r['shop_name'])}{(' · ' + esc(dist)) if dist else ''}</div>"
+                f"<div class='fs-kpi-value' style='font-size:1.05rem;white-space:normal;overflow-wrap:anywhere;line-height:1.25'>{esc(fmt_num(r['quantity']))} × {esc(r['product_name'])}</div>"
+                f"<div style='color:var(--muted);font-size:.85rem;margin:4px 0'>{esc(tl(r['category']))} · {esc(t('{0} кг', fmt_num(r['weight_kg'], 1)))} · {esc(fmt_kzt(r['value_kzt']))}</div>"
+                f"<div style='font-size:.85rem'>{esc(r['shop_address'] or '')}</div>"
+                f"<div style='color:var(--muted);font-size:.8rem;margin-top:4px'>{esc(t('Предложение ещё {0} мин', left))}"
+                f"{(' · ' + esc(_donation_tags(r))) if _donation_tags(r) else ''}</div>"
+            )
+            if st.button(t('Заберём'), key=f"don_accept_{r['id']}", type="primary", width="stretch"):
+                try:
+                    st.session_state.donation_accepted = accept_donation(r["id"], user["id"])
+                except ValueError as exc:
+                    st.session_state.donation_error = t_msg(str(exc))
+                st.rerun()
+
+
+def charity_pickups(user: dict) -> None:
+    section(t('Мои получения'), t('Назовите код в заведении — оно подтвердит передачу, и появится акт'))
+    df = donations_df(charity_id=user["id"])
+    live = df[df["status"] == "accepted"] if not df.empty else df
+    if live.empty:
+        empty_state("hint", t('Нечего забирать'), t('Выберите пожертвование в разделе «Доступные пожертвования».'))
+    for r in live.to_dict("records"):
+        c1, c2 = st.columns([3, 1], vertical_alignment="center")
+        with c1:
+            render_html(ticket({**r, "status": "active", "free": True}))
+        with c2:
+            st.caption(t('Забрать до {0}', f"{(r['accepted_at'] + timedelta(hours=DONATION_HOLD_HOURS)):%d.%m %H:%M}"))
+            if st.button(t('Не сможем забрать'), key=f"don_release_{r['id']}", width="stretch"):
+                release_donation(r["id"], user["id"])
+                st.rerun()
+    st.divider()
+    _donation_kpis(donation_summary(charity_id=user["id"]), t('получено всего'))
+    section(t('История и акты'))
+    _donation_history(df, f"charity{user['id']}", "shop_name")
+
+
+def charity_profile(user: dict) -> None:
+    section(t('Профиль организации'), t('Адрес и категории определяют, какие пожертвования вы видите'))
+    with st.form("charity_profile_form"):
+        org = st.text_input(t('Название'), value=user.get("organization_name") or "")
+        kinds = DONATION_CHARITY_KINDS
+        kind = st.selectbox(t('Тип организации'), kinds, format_func=tl,
+                            index=kinds.index(user["charity_kind"]) if user.get("charity_kind") in kinds else 0)
+        address = st.text_input(t('Адрес в Алматы'), value=user.get("address") or "")
+        c1, c2 = st.columns(2)
+        lat = c1.number_input(t('Широта'), value=float(user.get("latitude") or ALMATY_CENTER[0]), format="%.4f", min_value=43.0, max_value=43.5)
+        lon = c2.number_input(t('Долгота'), value=float(user.get("longitude") or ALMATY_CENTER[1]), format="%.4f", min_value=76.6, max_value=77.2)
+        c3, c4 = st.columns(2)
+        hours = c3.text_input(t('Часы приёма'), value=user.get("working_hours") or "09:00–21:00")
+        phone = c4.text_input(t('Телефон'), value=user.get("phone") or "")
+        accepts = st.multiselect(t('Принимаем категории'), DONATION_CATEGORIES, default=[c for c in user.get("accepts", []) if c in DONATION_CATEGORIES],
+                                 format_func=tl, placeholder=t('Все категории'))
+        if st.form_submit_button(t('Сохранить профиль'), type="primary", width="stretch"):
+            update_shop_profile(user["id"], organization_name=org.strip() or user["organization_name"], charity_kind=kind,
+                                address=address.strip(), latitude=lat, longitude=lon, working_hours=hours.strip(),
+                                phone=phone.strip(), accepts=accepts)
+            st.toast(t('Профиль сохранён'))
+            st.rerun()
+
+
+def render_charity(user: dict, page: str) -> None:
+    {"Доступные пожертвования": charity_offers, "Мои получения": charity_pickups}.get(page, charity_profile)(user)
+
+
+def admin_donations() -> None:
+    section(t('Пожертвования фондам'), t('Все передачи по городу — для отчётности платформы'))
+    df = donations_df()
+    _donation_kpis(donation_summary(), t('по всем заведениям'))
+    if df.empty:
+        return
+    by_shop = df[df["status"] == "handed"].groupby("shop_name").agg(acts=("id", "count"), kg=("weight_kg", "sum"),
+                                                                     value=("value_kzt", "sum")).reset_index()
+    st.dataframe(by_shop.sort_values("kg", ascending=False), hide_index=True, width="stretch",
+                 column_config={"shop_name": t('Заведение'), "acts": t('Актов'),
+                                "kg": st.column_config.NumberColumn(t('Передано, кг'), format="%.1f"),
+                                "value": st.column_config.NumberColumn(t('Стоимость, ₸'), format="localized")})
+    st.download_button(t('Отчёт по пожертвованиям (CSV)'), donation_report_csv(df, t), "FoodSave_donations_all.csv",
+                       "text/csv", key="adm_don_csv")
+
+
 def render_shop(user: dict, page: str) -> None:
     with loading("kpis", 4, t('Пересчитываем прогноз спроса…')):
         forecast_df, curves = build_inventory_forecast_df(owner_id=user["id"])
@@ -1385,6 +1797,10 @@ def render_shop(user: dict, page: str) -> None:
         shop_assistant(user)
     elif page == SHOP_PAGES[5]:
         shop_data_input(user)
+    elif page == "ESG и наклейка":
+        shop_esg_page(user)
+    elif page == "Пожертвования":
+        shop_donations(user)
     else:
         shop_profile(user)
 
@@ -1452,6 +1868,10 @@ def booking_dialog(product_id: int, buyer_id: int) -> None:
     p = rows.iloc[0].to_dict()
     with st.container(border=True, key=f"pcard_dialog_{product_id}"):
         render_html(product_card(p))
+    rel = buyer_reliability(buyer_id)
+    if rel["level"] != "reliable":
+        st.warning(t('Надёжность {0}/100 · {1}. Лимит: {2} активн. брони, сюрприз-боксов — {3}.', rel["score"], t(rel["title"]),
+                     rel["max_active"], rel["max_boxes"]))
     qty = st.number_input(t('Количество'), min_value=1, max_value=int(p["current_stock"]), value=1)
     total, old_total = p["unit_price"] * qty, p["original_price"] * qty
     render_html(
@@ -1585,6 +2005,8 @@ def buyer_alerts(user: dict) -> None:
                 st.toast(t('Заказ выдан, эко-баллы начислены'))
             elif old == BOOKING_ACTIVE and status == BOOKING_CANCELLED:
                 st.toast(t('Одна из броней отменена заведением'))
+            elif old == BOOKING_ACTIVE and status == BOOKING_NO_SHOW:
+                st.toast(t('Бронь не забрали до конца выдачи — она закрыта, надёжность снижена'))
     st.session_state.seen_buyer_status = statuses
     offered = {e["id"] for e in get_buyer_waitlist(user["id"]) if e["status"] == "offered"}
     for _ in offered - st.session_state.get("seen_wl_offers", set()):
@@ -1911,6 +2333,54 @@ def buyer_map(user: dict) -> None:
                 render_html("<div style='height:10px'></div>")
 
 
+
+REL_TONES = {"reliable": "success", "warned": "warning", "limited": "danger", "suspended": "danger"}
+REL_COLORS = {"reliable": "var(--leaf)", "warned": "var(--amber)", "limited": "var(--apple)", "suspended": "var(--apple)"}
+
+
+def reliability_card(r: dict) -> str:
+    """Score bar, level and limits of a buyer."""
+    if r["level"] == "suspended":
+        limits = t('Бронирование снова станет доступно {0}', f"{r['suspended_until']:%d.%m.%Y}")
+    elif r["max_boxes"]:
+        limits = t('Можно держать до {0} броней, из них сюрприз-боксов — до {1}', r["max_active"], r["max_boxes"])
+    else:
+        limits = t('Можно держать {0} бронь, сюрприз-боксы недоступны', r["max_active"])
+    facts = t('За {0} дней: неявок {1}, поздних отмен {2}, забрано вовремя {3}', r["window_days"], r["no_shows"],
+              r["late_cancels"], r["pickups"])
+    return (f"<div class='fs-card' style='padding:16px 18px'>"
+            f"<div class='fs-kpi-label'>{esc(t('Надёжность'))} · {badge(t(r['title']), REL_TONES[r['level']])}</div>"
+            f"<div class='fs-kpi-value'>{r['score']} <span style='font-size:.9rem;color:var(--muted)'>/ 100</span></div>"
+            f"<div class='fs-level'><div style='width:{r['score']}%;background:{REL_COLORS[r['level']]}'></div></div>"
+            f"<div style='font-size:.85rem;margin-top:8px'>{esc(limits)}</div>"
+            f"<div style='color:var(--muted);font-size:.8rem;margin-top:4px'>{esc(facts)}</div>"
+            f"<div style='color:var(--muted);font-size:.8rem;margin-top:4px'>{esc(t(r['tip']))}</div></div>")
+
+
+def admin_reliability() -> None:
+    section(t('Надёжность покупателей'), t('Неявки и поздние отмены за 60 дней. «Простить» обнуляет историю покупателя.'))
+    rows = reliability_all_buyers()
+    if not rows:
+        return
+    df = pd.DataFrame(rows)
+    df["title"] = df["title"].map(tl)
+    st.dataframe(df[["name", "score", "title", "no_shows", "late_cancels", "pickups", "active"]], hide_index=True,
+                 width="stretch",
+                 column_config={"name": t('Покупатель'),
+                                "score": st.column_config.ProgressColumn(t('Надёжность'), min_value=0, max_value=100, format="%d"),
+                                "title": t('Уровень'), "no_shows": t('Неявки'), "late_cancels": t('Поздние отмены'),
+                                "pickups": t('Забрано вовремя'), "active": t('Активные брони')})
+    risky = [r for r in rows if r["level"] != "reliable"]
+    if risky:
+        c1, c2 = st.columns([2, 1], vertical_alignment="bottom")
+        pick = c1.selectbox(t('Покупатель'), range(len(risky)), key="rel_pick",
+                            format_func=lambda i: f"{risky[i]['name']} · {risky[i]['score']}")
+        if c2.button(t('Простить неявки'), key="rel_forgive", width="stretch"):
+            reliability_forgive(risky[pick]["id"])
+            st.toast(t('История надёжности обнулена: {0}', risky[pick]["name"]))
+            st.rerun()
+
+
 def buyer_bookings(user: dict) -> None:
     section(t('Мои бронирования'), t('Покажите код на кассе в часы вечерней выдачи'))
     st.session_state.pop("last_bookings", None)
@@ -1922,12 +2392,16 @@ def buyer_bookings(user: dict) -> None:
                   on_click=lambda: st.session_state.update(nav_buyer=BUYER_PAGES[0]))
         return
 
+    rel = buyer_reliability(user["id"])
+    if rel["level"] != "reliable":
+        render_html(reliability_card(rel))
     status_filter = st.segmented_control(
-        t('Статус'), ["Активные", "Выданные", "Отменённые", "Все"], default="Активные", key="bk_status",
+        t('Статус'), ["Активные", "Выданные", "Отменённые", "Неявки", "Все"], default="Активные", key="bk_status",
         format_func=tl,
     ) or "Активные"
     mapping = {"Активные": [BOOKING_ACTIVE], "Выданные": [BOOKING_COMPLETED], "Отменённые": [BOOKING_CANCELLED],
-               "Все": [BOOKING_ACTIVE, BOOKING_COMPLETED, BOOKING_CANCELLED]}
+               "Неявки": [BOOKING_NO_SHOW],
+               "Все": [BOOKING_ACTIVE, BOOKING_COMPLETED, BOOKING_CANCELLED, BOOKING_NO_SHOW]}
     view = bookings[bookings["status"].isin(mapping[status_filter])]
     reviews = get_buyer_reviews(user["id"])
     if st.session_state.pop("review_saved", False):
@@ -1942,8 +2416,13 @@ def buyer_bookings(user: dict) -> None:
             c1, c2 = st.columns([1.6, 1], vertical_alignment="center")
             c1.caption(t('Создана {0}', _ts(b['created_at'])) +
                        (t(' · выдана {0}', _ts(b['completed_at'])) if b["status"] == BOOKING_COMPLETED else ""))
+            if b["status"] == BOOKING_NO_SHOW:
+                c1.caption(t('Не забран до конца выдачи — надёжность снижена'))
+            if b["late_cancel"]:
+                c1.caption(t('Поздняя отмена — надёжность снижена'))
             if b["status"] == BOOKING_ACTIVE and c2.button(t('Отменить'), key=f"bcancel_{b['id']}",
-                                                            width="stretch"):
+                                                            width="stretch",
+                                                            help=t('Отменяйте заранее: отмена меньше чем за час до выдачи снижает надёжность')):
                 cancel_booking(int(b["id"]), buyer_id=user["id"])
                 st.toast(t('Бронь {0} отменена', b['display_code']))
                 st.rerun()
@@ -1979,6 +2458,7 @@ def buyer_eco(user: dict) -> None:
             ("", t('Эко-баллы'), str(points), t('+10 за заказ, +5 за кг'), "success"),
         ]
     )
+    render_html("<div style='height:14px'></div>" + reliability_card(buyer_reliability(user["id"])))
     render_html(
         f"<div class='fs-card' style='padding:18px 20px;margin-top:14px'>"
         f"<div style='display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap'>"
@@ -2267,6 +2747,24 @@ def admin_analytics() -> None:
     with l2:
         render_html(_league_rows(lt))
 
+    section(t('ESG-уровни партнёров · 12 месяцев'), t('Скачайте сертификат любого заведения для отчёта или проверки'))
+    esg_rows = []
+    for s in league_shops:
+        r, c = esg_report_for(int(s["id"]), "Y", today)
+        esg_rows.append({"id": int(s["id"]), t('Заведение'): r["name"], t('Спасено, кг'): r["kg"], t('CO₂, кг'): r["co2"],
+                         t('Заказов'): r["orders"], t('Уровень'): t(r["level"]), "_rep": r, "_cert": c})
+    if esg_rows:
+        st.dataframe(pd.DataFrame(esg_rows).drop(columns=["id", "_rep", "_cert"]), hide_index=True, width="stretch")
+        e1, e2 = st.columns([2, 1], vertical_alignment="bottom")
+        pick = e1.selectbox(t('Сертификат заведения'), range(len(esg_rows)), format_func=lambda i: esg_rows[i][t('Заведение')],
+                            key="adm_esg_pick")
+        row = esg_rows[pick]
+        try:
+            e2.download_button(t('Скачать PDF'), certificate_pdf(row["_rep"], row["_cert"], t, today),
+                               f"FoodSave_ESG_{row['_cert']}.pdf", "application/pdf", width="stretch", key="adm_esg_dl")
+        except RuntimeError as exc:
+            e2.error(t_msg(str(exc)))
+
     c3, c4 = st.columns(2, gap="large")
     with c3:
         section(t('Топ заведений'))
@@ -2293,7 +2791,7 @@ def admin_analytics() -> None:
 def admin_users(admin: dict) -> None:
     section(t('Верификация заведений'))
     users = list_users_df()
-    pending = users[(users["role"] == ROLE_SHOP) & (~users["is_verified"])] if not users.empty else users
+    pending = users[(users["role"].isin([ROLE_SHOP, ROLE_CHARITY])) & (~users["is_verified"])] if not users.empty else users
     if pending.empty:
         st.success(t('Все заведения проверены '))
     for _, u in pending.iterrows():
@@ -2308,9 +2806,9 @@ def admin_users(admin: dict) -> None:
             st.rerun()
 
     section(t('Все пользователи'), t('Отметьте флажки и сохраните — администратора заблокировать нельзя'))
-    role_filter = st.segmented_control(t('Роль'), ["Все", "Заведения", "Покупатели", "Админы"], default="Все",
+    role_filter = st.segmented_control(t('Роль'), ["Все", "Заведения", "Покупатели", "Фонды", "Админы"], default="Все",
                                        key="adm_role", format_func=tl) or "Все"
-    role_map = {"Заведения": ROLE_SHOP, "Покупатели": ROLE_BUYER, "Админы": ROLE_ADMIN}
+    role_map = {"Заведения": ROLE_SHOP, "Покупатели": ROLE_BUYER, "Фонды": ROLE_CHARITY, "Админы": ROLE_ADMIN}
     view = users if role_filter == "Все" else users[users["role"] == role_map[role_filter]]
     cols = ["id", "display_name", "role", "is_verified", "is_active", "username", "email", "phone", "eco_points",
             "address", "created_at"]
@@ -2320,7 +2818,7 @@ def admin_users(admin: dict) -> None:
         column_config={
             "id": st.column_config.NumberColumn("ID", width="small"), "username": t('Логин'),
             "display_name": t('Имя / заведение'),
-            "role": st.column_config.SelectboxColumn(t('Роль'), options=[ROLE_ADMIN, ROLE_SHOP, ROLE_BUYER]),
+            "role": st.column_config.SelectboxColumn(t('Роль'), options=[ROLE_ADMIN, ROLE_SHOP, ROLE_BUYER, ROLE_CHARITY]),
             "email": "E-mail", "phone": t('Телефон'), "address": t('Адрес'), "eco_points": t('Эко-баллы'),
             "is_verified": st.column_config.CheckboxColumn(t('Верифицирован')),
             "is_active": st.column_config.CheckboxColumn(t('Активен')),
@@ -2340,6 +2838,8 @@ def admin_users(admin: dict) -> None:
                 changes += 1
         st.toast(t('Изменений сохранено: {0}', changes))
         st.rerun()
+
+    admin_reliability()
 
     section(t('Модерация отзывов'), t('Скрытый отзыв не показывается покупателям и не влияет на рейтинг, но остаётся в базе'))
     rv = list_reviews_df()
@@ -2370,9 +2870,10 @@ def admin_users(admin: dict) -> None:
 def admin_transactions() -> None:
     section(t('Все бронирования'))
     bookings = get_bookings_df()
-    status = st.segmented_control(t('Статус'), ["Все", "Активные", "Выданные", "Отменённые"], default="Все",
+    status = st.segmented_control(t('Статус'), ["Все", "Активные", "Выданные", "Отменённые", "Неявки"], default="Все",
                                   key="adm_bk", format_func=tl) or "Все"
-    smap = {"Активные": BOOKING_ACTIVE, "Выданные": BOOKING_COMPLETED, "Отменённые": BOOKING_CANCELLED}
+    smap = {"Активные": BOOKING_ACTIVE, "Выданные": BOOKING_COMPLETED, "Отменённые": BOOKING_CANCELLED,
+            "Неявки": BOOKING_NO_SHOW}
     view = bookings if status == "Все" or bookings.empty else bookings[bookings["status"] == smap[status]]
     if view.empty:
         empty_state("hint", t('Бронирований пока нет'), t('Здесь будут все брони покупателей Алматы.'))
@@ -2473,6 +2974,218 @@ def admin_ml_reports() -> None:
             st.rerun()
 
 
+
+FRAUD_ENTITY_LABELS = {"buyer": "Покупатель", "shop": "Заведение", "product": "Товар"}
+FRAUD_VENUE_RULES = {"inflated_base", "fake_urgency", "box_honesty", "instant_pickup"}
+
+
+def _fraud_evidence(s: dict) -> str:
+    args = [tl(a) if isinstance(a, str) and a in CATEGORIES
+            else fmt_num(a) if isinstance(a, int) and abs(a) >= 1000 else a for a in s["evidence_args"]]
+    return t(s["evidence_tpl"], *args)
+
+
+def _fraud_signal(s: dict, admin: dict, bookings: pd.DataFrame) -> None:
+    tone = {"high": "danger", "medium": "warning", "low": "neutral"}[s["severity"]]
+    with st.container(border=True, key=f"fraud_{s['key']}"):
+        status = ""
+        if s["review"] == "confirmed":
+            status = " " + badge(t('Нарушение подтверждено'), "danger")
+        elif s["review"] == "dismissed" and not s["open"]:
+            status = " " + badge(t('Ложная тревога'), "neutral")
+        elif s["review"] == "dismissed":
+            status = " " + badge(t('Вернулся: доказательств стало больше'), "warning")
+        render_html(f"<div>{badge(t(FRAUD_SEVERITY_LABELS[s['severity']]), tone)} "
+                    f"<b>{esc(t(s['title']))}</b> · {esc(s['entity_name'])}{status}</div>"
+                    f"<div style='color:var(--ink-2);font-size:.9rem;margin-top:6px'>{esc(_fraud_evidence(s))}</div>")
+        related = bookings[bookings["id"].isin(s["booking_ids"])] if s["booking_ids"] and not bookings.empty else pd.DataFrame()
+        if not related.empty:
+            with st.expander(t('Брони ({0})', len(related))):
+                st.dataframe(related[["display_code", "status", "buyer_name", "shop_name", "product_name", "quantity",
+                                      "total_price", "created_at", "completed_at"]],
+                             hide_index=True, width="stretch",
+                             column_config={"display_code": t('Код'), "status": t('Статус'), "buyer_name": t('Покупатель'),
+                                            "shop_name": t('Заведение'), "product_name": t('Товар'), "quantity": t('Кол-во'),
+                                            "total_price": st.column_config.NumberColumn(t('Сумма, ₸'), format="localized"),
+                                            "created_at": st.column_config.DatetimeColumn(t('Создана'), format="DD.MM HH:mm:ss"),
+                                            "completed_at": st.column_config.DatetimeColumn(t('Выдана'), format="DD.MM HH:mm:ss")})
+        if not s["open"]:
+            if st.button(t('Вернуть в работу'), key=f"fr_reopen_{s['key']}"):
+                fraud_reopen(s["key"])
+                st.rerun()
+            return
+        cols = st.columns(4)
+        if cols[0].button(t('Нарушение'), key=f"fr_ok_{s['key']}", type="primary", width="stretch"):
+            fraud_decide(s, "confirmed", admin["id"])
+            st.rerun()
+        if cols[1].button(t('Ложная тревога'), key=f"fr_no_{s['key']}", width="stretch"):
+            fraud_decide(s, "dismissed", admin["id"])
+            st.rerun()
+        active_ids = (related[related["status"] == BOOKING_ACTIVE]["id"].tolist() if not related.empty else [])
+        if s["buyer_ids"] or s["entity_type"] == "buyer":
+            buyers = s["buyer_ids"] or [s["entity_id"]]
+            if cols[2].button(t('Заблокировать ({0})', len(buyers)), key=f"fr_block_{s['key']}", width="stretch",
+                              help=t('Блокирует аккаунты покупателей из сигнала; их активные брони отменяются')):
+                fraud_cancel_bookings(active_ids)
+                fraud_block(buyers)
+                fraud_decide(s, "confirmed", admin["id"], t('Аккаунты заблокированы'))
+                st.toast(t('Заблокировано аккаунтов: {0}', len(buyers)))
+                st.rerun()
+        if active_ids and cols[3].button(t('Отменить брони ({0})', len(active_ids)), key=f"fr_cancel_{s['key']}",
+                                         width="stretch"):
+            n = fraud_cancel_bookings(active_ids)
+            fraud_decide(s, "confirmed", admin["id"], t('Отменено броней: {0}', n))
+            st.toast(t('Отменено броней: {0}', n))
+            st.rerun()
+        if s["product_id"] and cols[2].button(t('Убрать «скидку»'), key=f"fr_reset_{s['key']}", width="stretch",
+                                              help=t('Ставит скидку 0%: товар продаётся по базовой цене, пока партнёр её не исправит')):
+            fraud_reset_discount(s["product_id"])
+            fraud_decide(s, "confirmed", admin["id"], t('Скидка убрана'))
+            st.rerun()
+        if s["entity_type"] in ("shop", "product") and s["shop_id"] and cols[3].button(
+                t('Снять верификацию'), key=f"fr_unver_{s['key']}", width="stretch",
+                help=t('Заведение пропадёт с витрины до повторной проверки')):
+            set_user_verified(int(s["shop_id"]), False)
+            fraud_decide(s, "confirmed", admin["id"], t('Верификация снята'))
+            st.rerun()
+
+
+def admin_antifraud(admin: dict) -> None:
+    section(t('Антифрод'), t('Подозрительные брони, аккаунты и «скидки». Система только подсвечивает — решение за вами.'))
+    signals = fraud_detect()
+    open_ = [s for s in signals if s["open"]]
+    kpi_row([
+        ("", t('Открытых сигналов'), str(len(open_)), t('ждут решения'), "warning" if open_ else "success"),
+        ("", t('Высокий риск'), str(sum(s["severity"] == "high" for s in open_)), t('проверьте в первую очередь'), "danger"),
+        ("", t('Под подозрением'), str(len({(s["entity_type"], s["entity_id"]) for s in open_})), t('аккаунтов и товаров'), "neutral"),
+        ("", t('Решено'), str(len(signals) - len(open_)), t('нарушения и ложные тревоги'), "neutral"),
+    ])
+    scores = fraud_risk_scores(signals)
+    if not scores.empty:
+        st.dataframe(scores.assign(rules=scores["rules"].map(lambda rs: ", ".join(t(r) for r in rs)),
+                                   entity_type=scores["entity_type"].map(lambda e: t(FRAUD_ENTITY_LABELS[e]))),
+                     hide_index=True, width="stretch", column_order=["name", "entity_type", "score", "rules"],
+                     column_config={"name": t('Кто / что'), "entity_type": t('Тип'),
+                                    "score": st.column_config.ProgressColumn(t('Риск'), min_value=0, max_value=100, format="%d"),
+                                    "rules": t('Сработавшие правила')})
+    view = st.segmented_control(t('Показать'), ["Открытые", "Решённые"], default="Открытые", key="fraud_view",
+                                format_func=tl) or "Открытые"
+    shown = open_ if view == "Открытые" else [s for s in signals if not s["open"]]
+    bookings = get_bookings_df()
+    tab_b, tab_v = st.tabs([t('Брони и покупатели'), t('Заведения и скидки')])
+    for tab, venue in ((tab_b, False), (tab_v, True)):
+        with tab:
+            part = [s for s in shown if (s["rule"] in FRAUD_VENUE_RULES) == venue]
+            if not part:
+                empty_state("happy", t('Подозрительного не найдено'), t('Правила проверяют данные при каждом открытии страницы.'))
+            for s in part:
+                _fraud_signal(s, admin, bookings)
+    with st.expander(t('Как работают правила')):
+        st.markdown(t(FRAUD_METHOD_MD))
+
+
+
+HEAT_PERIODS = {"30 дней": 30, "90 дней": 90}
+
+
+def heat_map_fig(s: dict, layer: str, height: int = 520) -> go.Figure:
+    fig = go.Figure()
+    waste, grid = s["waste"], s["grid"]
+    if layer == "Белые пятна" and not grid.empty:
+        for gap, color, size, name in ((False, LEAF, 7, t('Партнёр ближе {0} км', fmt_num(HEAT_GAP_KM, 1))),
+                                       (True, RED, 9, t('Белое пятно: партнёр дальше {0} км', fmt_num(HEAT_GAP_KM, 1)))):
+            part = grid[grid["gap"] == gap]
+            if part.empty:
+                continue
+            fig.add_trace(go.Scattermap(
+                lat=part["lat"], lon=part["lon"], mode="markers", name=name,
+                marker=dict(size=size, color=color, opacity=0.45 if gap else 0.35),
+                customdata=[[tl(d), (fmt_num(k, 1) if k is not None else "—"), n] for d, k, n in
+                            zip(part["district"], part["nearest_km"], part["nearest"])],
+                hovertemplate=t('<b>%{customdata[0]}</b><br>До ближайшего партнёра: %{customdata[1]} км<br>%{customdata[2]}<extra></extra>'),
+            ))
+    elif not waste.empty and waste["waste_kg"].sum() > 0:
+        fig.add_trace(go.Densitymap(
+            lat=waste["lat"], lon=waste["lon"], z=waste["waste_kg"], radius=85, opacity=0.9, showscale=False, zmin=0,
+            colorscale=[[0, "rgba(242,183,5,0)"], [0.12, "rgba(242,183,5,0.5)"], [0.55, "rgba(230,120,20,0.75)"],
+                        [1, "rgba(196,43,43,0.9)"]],
+            hoverinfo="skip",
+        ))
+    if not waste.empty:
+        top = float(waste["waste_kg"].max() or 1)
+        fig.add_trace(go.Scattermap(
+            lat=waste["lat"], lon=waste["lon"], mode="markers+text", name=t('Партнёры'),
+            text=waste["name"], textposition="top center", textfont=dict(size=11, color="#1F1A17"),
+            marker=dict(size=[7 + 9 * (w / top if top else 0) for w in waste["waste_kg"]], color="#1F1A17", opacity=0.85),
+            customdata=[[n, fmt_num(kg, 1), fmt_kzt(kzt), fmt_num(r, 1)] for n, kg, kzt, r in
+                        zip(waste["name"], waste["waste_kg"], waste["waste_kzt"], waste["waste_rate"])],
+            hovertemplate=t('<b>%{customdata[0]}</b><br>Списано: %{customdata[1]} кг · %{customdata[2]}<br>Доля списаний: %{customdata[3]}%<extra></extra>'),
+        ))
+    fig.update_layout(
+        map=dict(style="open-street-map", center=dict(lat=43.252, lon=76.900), zoom=10.4),
+        height=height, margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor="rgba(0,0,0,0)",
+        showlegend=layer == "Белые пятна", legend=dict(orientation="h", y=0.01, x=0.01, bgcolor="rgba(255,255,255,0.8)"),
+        hoverlabel=dict(bgcolor="#FFFFFF", bordercolor="#E4E4E7", font=dict(color="#18181B")),
+    )
+    return fig
+
+
+def admin_heatmap() -> None:
+    section(t('Тепловая карта Алматы'), t('Где больше всего списаний и где не хватает партнёров FoodSave'))
+    c1, c2 = st.columns(2)
+    period = c1.segmented_control(t('Период'), list(HEAT_PERIODS), default="30 дней", key="heat_period", format_func=tl) or "30 дней"
+    layer = c2.segmented_control(t('Слой'), ["Списания", "Белые пятна"], default="Списания", key="heat_layer", format_func=tl) or "Списания"
+    s = heat_summary(HEAT_PERIODS[period])
+    kpi_row([
+        ("", t('Списано'), t('{0} кг', fmt_num(s["waste_kg"], 1)), fmt_kzt(s["waste_kzt"]), "danger"),
+        ("", t('Доля списаний'), f"{fmt_num(s['waste_rate'], 1)}%", t('от проданного и списанного'), "warning"),
+        ("", t('Белые пятна'), f"{s['gap_share']}%", t('территории дальше {0} км от партнёра', fmt_num(HEAT_GAP_KM, 1)), "warning"),
+        ("", t('Районов без партнёров'), str(s["empty_districts"]), t('нужно ещё ~{0} заведений', s["need_total"]), "neutral"),
+    ])
+    st.plotly_chart(heat_map_fig(s, layer), width="stretch", config=PLOTLY_CONFIG, key="heat_map")
+    st.caption(t('Списания: размер точки и «тепло» — списанные кг за период. Белые пятна: сетка ~1 км по городу; красные точки дальше {0} км от ближайшего проверенного партнёра.', fmt_num(HEAT_GAP_KM, 1)))
+
+    left, right = st.columns([1.25, 1], gap="large")
+    table = s["districts"]
+    with left:
+        section(t('Где не хватает партнёров'), t('Сначала районы, где больше всего жителей без партнёра рядом и есть очередь за боксами'))
+        for r in table.head(3).to_dict("records"):
+            render_html(
+                f"<div class='fs-card' style='padding:12px 16px;margin-bottom:8px'>"
+                f"<div style='display:flex;justify-content:space-between;gap:8px'><b>{esc(tl(r['district']))}</b>"
+                f"{badge(t('+{0} партнёров', r['need']) if r['need'] else t('цель выполнена'), 'warning' if r['need'] else 'success')}</div>"
+                f"<div style='color:var(--ink-2);font-size:.88rem;margin-top:4px'>"
+                f"{esc(t('{0}% территории без партнёра рядом, это ≈ {1} тыс. жителей. Партнёров: {2} ({3} на 100 тыс.)', r['gap_share'], fmt_num(r['uncovered'] / 1000), r['partners'], fmt_num(r['per_100k'], 2)))}"
+                f"{esc(' ' + t('В очереди за боксами: {0}.', r['waiting'])) if r['waiting'] else ''}</div></div>")
+        st.dataframe(
+            table.assign(district=table["district"].map(tl)),
+            hide_index=True, width="stretch",
+            column_order=["district", "population", "partners", "per_100k", "gap_share", "waste_kg", "rescued_kg", "waiting", "need"],
+            column_config={
+                "district": t('Район'), "population": st.column_config.NumberColumn(t('Жителей (оценка)'), format="localized"),
+                "partners": t('Партнёров'), "per_100k": st.column_config.NumberColumn(t('На 100 тыс.'), format="%.2f"),
+                "gap_share": st.column_config.ProgressColumn(t('Белые пятна, %'), min_value=0, max_value=100, format="%d%%"),
+                "waste_kg": st.column_config.NumberColumn(t('Списано, кг'), format="%.1f"),
+                "rescued_kg": st.column_config.NumberColumn(t('Спасено, кг'), format="%.1f"),
+                "waiting": t('Очередь'), "need": t('Нужно ещё'),
+            })
+    with right:
+        section(t('Где больше всего списаний'), t('Заведения по списанным килограммам за период'))
+        w = s["waste"]
+        if w.empty or w["waste_kg"].sum() == 0:
+            empty_state("happy", t('Списаний нет'), t('За выбранный период партнёры ничего не списали.'))
+        else:
+            st.dataframe(
+                w.assign(district=w["district"].map(lambda d: tl(d) if d else "—")), hide_index=True, width="stretch",
+                column_order=["name", "district", "waste_kg", "waste_kzt", "waste_rate"],
+                column_config={"name": t('Заведение'), "district": t('Район'),
+                               "waste_kg": st.column_config.NumberColumn(t('Списано, кг'), format="%.1f"),
+                               "waste_kzt": st.column_config.NumberColumn(t('Списано, ₸'), format="localized"),
+                               "waste_rate": st.column_config.NumberColumn(t('Доля, %'), format="%.1f")})
+            st.caption(t('Высокая доля списаний — повод предложить заведению «Последний звонок», сюрприз-боксы или автопожертвование.'))
+    st.caption(t('Жители — приблизительная оценка по районам (~2024), только для сравнения. Цель пилота: {0} партнёра на 100 тыс. жителей.', fmt_num(HEAT_TARGET, 0)))
+
+
 def render_admin(user: dict, page: str) -> None:
     if page == ADMIN_PAGES[0]:
         admin_analytics()
@@ -2480,6 +3193,11 @@ def render_admin(user: dict, page: str) -> None:
         admin_users(user)
     elif page == ADMIN_PAGES[2]:
         admin_transactions()
+        admin_donations()
+    elif page == "Антифрод":
+        admin_antifraud(user)
+    elif page == "Тепловая карта":
+        admin_heatmap()
     else:
         admin_ml_reports()
 
@@ -2494,8 +3212,16 @@ def main() -> None:
 
     user = current_user()
     page = render_sidebar(user)
+    if st.query_params.get("partner"):
+        public_partner_page(user)
+        return
     if not user:
         render_auth_screen()
+        return
+    process_no_shows()  # close bookings nobody collected before the pickup window ended
+    process_donations()  # expire stale offers; auto-offer leftovers of venues whose pickup window closed
+    if user["role"] == ROLE_CHARITY:
+        render_charity(user, page)
         return
     if user["role"] == ROLE_SHOP:
         render_shop(user, page)

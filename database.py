@@ -3,7 +3,8 @@
 Three roles share one database:
 - ``admin``  — platform super-admin;
 - ``shop``   — partner venue (bakery, market, café, restaurant) selling discounted food;
-- ``buyer``  — end consumer who books discounted items and picks them up by code.
+- ``buyer``  — end consumer who books discounted items and picks them up by code;
+- ``charity`` — foundation / food bank / social canteen that accepts donated unsold food.
 
 All monetary values are stored in Kazakhstani tenge (KZT, ₸).
 """
@@ -33,6 +34,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    false,
     func,
     inspect,
     text,
@@ -50,11 +52,21 @@ load_dotenv()
 ROLE_ADMIN = "admin"
 ROLE_SHOP = "shop"
 ROLE_BUYER = "buyer"
-ROLES = (ROLE_ADMIN, ROLE_SHOP, ROLE_BUYER)
+ROLE_CHARITY = "charity"
+ROLES = (ROLE_ADMIN, ROLE_SHOP, ROLE_BUYER, ROLE_CHARITY)
+VERIFIED_ROLES = (ROLE_SHOP, ROLE_CHARITY)  # start unverified until an admin approves them
+
+DONATION_OFFERED = "offered"      # waiting for a charity
+DONATION_ACCEPTED = "accepted"    # a charity took it; pickup by code
+DONATION_HANDED = "handed"        # handed over (counts in reports)
+DONATION_EXPIRED = "expired"      # nobody came in time
+DONATION_CANCELLED = "cancelled"  # withdrawn by the venue
+DONATION_LIVE = (DONATION_OFFERED, DONATION_ACCEPTED)
 
 BOOKING_ACTIVE = "active"
 BOOKING_COMPLETED = "completed"
 BOOKING_CANCELLED = "cancelled"
+BOOKING_NO_SHOW = "no_show"  # nobody came before the pickup window closed (see reliability.py)
 
 DEFAULT_CITY = "Алматы"
 CURRENCY = "₸"
@@ -106,6 +118,10 @@ class User(Base):
     working_hours = Column(String(40), nullable=True)
     phone = Column(String(40), nullable=True)
     district = Column(String(40), nullable=True)  # Almaty district of a venue (eco-leagues), see eco_league.py
+    charity_kind = Column(String(30), nullable=True)  # charity: фонд / фудбанк / социальная столовая / приют
+    accepts = Column(String(200), nullable=True)  # charity: accepted categories, comma-separated; empty = all
+    auto_donate = Column(Boolean, nullable=False, default=False)  # venue: offer leftovers to charities automatically
+    reliability_reset_at = Column(DateTime, nullable=True)  # buyer: no-shows before this moment are forgiven
     eco_points = Column(Integer, nullable=False, default=0)
     is_verified = Column(Boolean, nullable=False, default=False)
     is_active = Column(Boolean, nullable=False, default=True)
@@ -184,6 +200,10 @@ class Booking(Base):
     status = Column(String(12), nullable=False, default=BOOKING_ACTIVE, index=True)
     created_at = Column(DateTime, nullable=False, default=datetime.now)
     completed_at = Column(DateTime, nullable=True)
+    cancelled_at = Column(DateTime, nullable=True)
+    cancelled_by = Column(String(10), nullable=True)  # buyer | shop | admin | system
+    late_cancel = Column(Boolean, nullable=False, default=False, server_default=false())  # buyer cancelled shortly before / during pickup
+    no_show_at = Column(DateTime, nullable=True)  # when the pickup window (plus grace) ran out
 
 
 
@@ -214,6 +234,49 @@ WAIT_EXPIRED = "expired"      # the hold ran out; the box went to the next in li
 WAIT_CANCELLED = "cancelled"  # the buyer left the queue
 WAIT_LIVE = (WAIT_WAITING, WAIT_OFFERED)
 WAITLIST_HOLD_MINUTES = 30
+
+
+class Donation(Base):
+    """Unsold food a venue gives away free of charge to a foundation / food bank («Пожертвовать» mode).
+
+    Product details are snapshotted: the product may change or be deleted later, the act must not.
+    """
+
+    __tablename__ = "donations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    shop_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    charity_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
+    product_name = Column(String(150), nullable=False)
+    category = Column(String(80), nullable=False, default="")
+    quantity = Column(Float, nullable=False)
+    weight_kg = Column(Float, nullable=False, default=0.0)
+    value_kzt = Column(Float, nullable=False, default=0.0)  # base (undiscounted) price × quantity
+    is_halal = Column(Boolean, nullable=False, default=False)
+    allergens = Column(String(120), nullable=False, default="")
+    source = Column(String(10), nullable=False, default="manual")  # manual | auto
+    status = Column(String(12), nullable=False, default=DONATION_OFFERED, index=True)
+    pickup_code = Column(String(4), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+    expires_at = Column(DateTime, nullable=False)
+    accepted_at = Column(DateTime, nullable=True)
+    handed_at = Column(DateTime, nullable=True)
+
+
+class FraudReview(Base):
+    """An admin decision on an antifraud signal (see antifraud.py). ``fingerprint`` is the evidence the
+    decision was made on: a dismissed signal comes back when its evidence grows."""
+
+    __tablename__ = "fraud_reviews"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    signal_key = Column(String(120), nullable=False, unique=True, index=True)
+    status = Column(String(12), nullable=False)  # confirmed | dismissed
+    fingerprint = Column(String(60), nullable=False, default="")
+    note = Column(String(300), nullable=False, default="")
+    admin_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    decided_at = Column(DateTime, nullable=False, default=datetime.now)
 
 
 class WaitlistEntry(Base):
@@ -316,6 +379,43 @@ def _m006_user_district(conn) -> None:
                      {"d": assign_district(float(lat), float(lon)), "id": uid})
 
 
+def _m007_donations(conn) -> None:
+    """Charity accounts (users.charity_kind, users.accepts), venue auto-donate flag and table donations."""
+    cols = _columns(conn, "users")
+    false = "0" if _IS_SQLITE else "FALSE"
+    if "charity_kind" not in cols:
+        conn.execute(text("ALTER TABLE users ADD COLUMN charity_kind VARCHAR(30)"))
+    if "accepts" not in cols:
+        conn.execute(text("ALTER TABLE users ADD COLUMN accepts VARCHAR(200)"))
+    if "auto_donate" not in cols:
+        conn.execute(text(f"ALTER TABLE users ADD COLUMN auto_donate BOOLEAN NOT NULL DEFAULT {false}"))
+    Donation.__table__.create(bind=conn, checkfirst=True)
+
+
+def _m008_fraud_reviews(conn) -> None:
+    """New table fraud_reviews for admin decisions on antifraud signals; existing tables are untouched."""
+    FraudReview.__table__.create(bind=conn, checkfirst=True)
+
+
+def _m009_booking_reliability(conn) -> None:
+    """Booking cancellation details and no-shows for buyer reliability scoring.
+
+    Existing buyers start with a clean slate (reliability_reset_at = now): old active bookings that turn
+    into no-shows on the first run are not held against anyone.
+    """
+    cols = _columns(conn, "bookings")
+    false = "0" if _IS_SQLITE else "FALSE"
+    stamp = "DATETIME" if _IS_SQLITE else "TIMESTAMP"
+    for name, ddl in (("cancelled_at", stamp), ("cancelled_by", "VARCHAR(10)"),
+                      ("late_cancel", f"BOOLEAN NOT NULL DEFAULT {false}"), ("no_show_at", stamp)):
+        if name not in cols:
+            conn.execute(text(f"ALTER TABLE bookings ADD COLUMN {name} {ddl}"))
+    if "reliability_reset_at" not in _columns(conn, "users"):
+        conn.execute(text(f"ALTER TABLE users ADD COLUMN reliability_reset_at {stamp}"))
+    conn.execute(text("UPDATE users SET reliability_reset_at = :ts WHERE role = :r AND reliability_reset_at IS NULL"),
+                 {"ts": datetime.now(), "r": ROLE_BUYER})
+
+
 MIGRATIONS: list[tuple[str, Any]] = [
     ("001_product_dietary_columns", _m001_product_dietary_columns),
     ("002_backfill_dietary_tags", _m002_backfill_dietary_tags),
@@ -323,6 +423,9 @@ MIGRATIONS: list[tuple[str, Any]] = [
     ("004_waitlist_table", _m004_waitlist_table),
     ("005_reviews_table", _m005_reviews_table),
     ("006_user_district", _m006_user_district),
+    ("007_donations", _m007_donations),
+    ("008_fraud_reviews", _m008_fraud_reviews),
+    ("009_booking_reliability", _m009_booking_reliability),
 ]
 
 
@@ -424,7 +527,11 @@ def user_to_dict(user: User) -> dict[str, Any]:
         "working_hours": user.working_hours,
         "phone": user.phone,
         "district": user.district,
+        "charity_kind": user.charity_kind,
+        "accepts": [c for c in (user.accepts or "").split(",") if c],
+        "auto_donate": bool(user.auto_donate),
         "eco_points": int(user.eco_points or 0),
+        "reliability_reset_at": user.reliability_reset_at,
         "is_verified": bool(user.is_verified),
         "is_active": bool(user.is_active),
         "created_at": user.created_at,
@@ -444,8 +551,9 @@ def create_user(
     phone: str | None = None,
     is_verified: bool | None = None,
     eco_points: int = 0,
+    charity_kind: str | None = None,
 ) -> dict[str, Any]:
-    """Register a new account. Shops start unverified until an admin approves them."""
+    """Register a new account. Shops and charities start unverified until an admin approves them."""
     username = username.strip()
     email = email.strip().lower()
     if role not in ROLES:
@@ -458,6 +566,8 @@ def create_user(
         raise ValueError("Пароль должен содержать минимум 6 символов.")
     if role == ROLE_SHOP and not (organization_name or "").strip():
         raise ValueError("Укажите название заведения.")
+    if role == ROLE_CHARITY and not (organization_name or "").strip():
+        raise ValueError("Укажите название организации.")
 
     with session_scope() as session:
         exists = (
@@ -468,7 +578,7 @@ def create_user(
         if exists:
             raise ValueError("Пользователь с таким логином или e-mail уже существует.")
 
-        verified = is_verified if is_verified is not None else role != ROLE_SHOP
+        verified = is_verified if is_verified is not None else role not in VERIFIED_ROLES
         user = User(
             username=username,
             email=email,
@@ -481,7 +591,8 @@ def create_user(
             longitude=longitude,
             working_hours=(working_hours or "").strip() or None,
             phone=(phone or "").strip() or None,
-            district=assign_district(latitude, longitude) if role == ROLE_SHOP else None,
+            district=assign_district(latitude, longitude) if role in VERIFIED_ROLES else None,
+            charity_kind=(charity_kind or "").strip() or None if role == ROLE_CHARITY else None,
             eco_points=int(eco_points),
             is_verified=bool(verified),
             is_active=True,
@@ -527,7 +638,8 @@ def get_user_by_username(username: str) -> dict[str, Any] | None:
 
 def update_shop_profile(user_id: int, **fields: Any) -> dict[str, Any]:
     """Update editable profile fields of a venue (address, coordinates, hours, phone...)."""
-    allowed = {"organization_name", "address", "latitude", "longitude", "working_hours", "phone", "district"}
+    allowed = {"organization_name", "address", "latitude", "longitude", "working_hours", "phone", "district",
+               "auto_donate", "charity_kind", "accepts"}
     with session_scope() as session:
         user = session.get(User, int(user_id))
         if not user:
@@ -536,6 +648,10 @@ def update_shop_profile(user_id: int, **fields: Any) -> dict[str, Any]:
             if key in allowed:
                 if key == "district" and value not in DISTRICTS:
                     raise ValueError("Неизвестный район Алматы.")
+                if key == "accepts":
+                    value = ",".join(v for v in (value or []) if v) or None
+                if key == "auto_donate":
+                    value = bool(value)
                 setattr(user, key, value)
         return user_to_dict(user)
 
@@ -1313,6 +1429,9 @@ def join_waitlist(buyer_id: int, shop_id: int) -> dict[str, Any]:
                  .filter(WaitlistEntry.buyer_id == buyer.id, WaitlistEntry.shop_id == shop.id,
                          WaitlistEntry.status.in_(WAIT_LIVE)).first())
         if entry is None:
+            from reliability import check_can_book
+
+            check_can_book(session, buyer, True, count_active=False)
             if _box_available(session, shop.id, now):
                 raise ValueError("Боксы ещё есть — бронируйте прямо на витрине.")
             entry = WaitlistEntry(buyer_id=buyer.id, shop_id=shop.id, status=WAIT_WAITING, created_at=now)
@@ -1460,6 +1579,9 @@ def create_booking(buyer_id: int, product_id: int, quantity: int = 1) -> dict[st
             raise ValueError("Заведение сейчас не принимает бронирования.")
         if float(product.current_stock) < qty:
             raise ValueError(f"Недостаточно товара: осталось {int(product.current_stock)} шт.")
+        from reliability import check_can_book  # local import: reliability imports this module
+
+        check_can_book(session, buyer, bool(product.is_surprise_box))
         my_offer = None
         if product.is_surprise_box:
             now = datetime.now()
@@ -1503,7 +1625,11 @@ def create_booking(buyer_id: int, product_id: int, quantity: int = 1) -> dict[st
 
 
 def cancel_booking(booking_id: int, buyer_id: int | None = None, shop_id: int | None = None) -> None:
-    """Cancel an active booking and return the reserved quantity to stock."""
+    """Cancel an active booking and return the reserved quantity to stock.
+
+    Records who cancelled; a buyer cancelling shortly before or during the pickup window is a «late
+    cancel» for reliability scoring (reliability.py).
+    """
     with session_scope() as session:
         booking = session.get(Booking, int(booking_id))
         if not booking:
@@ -1518,6 +1644,14 @@ def cancel_booking(booking_id: int, buyer_id: int | None = None, shop_id: int | 
         if product:
             product.current_stock = round(float(product.current_stock) + booking.quantity, 2)
         booking.status = BOOKING_CANCELLED
+        booking.cancelled_at = datetime.now()
+        booking.cancelled_by = "buyer" if buyer_id is not None else ("shop" if shop_id is not None else "admin")
+        if buyer_id is not None:
+            from reliability import is_late_cancel  # local import: reliability imports this module
+
+            shop = session.get(User, booking.shop_id)
+            booking.late_cancel = is_late_cancel(booking.created_at, shop.working_hours if shop else None,
+                                                 booking.cancelled_at)
         session.flush()
         if product and product.is_surprise_box:
             _process_waitlist(session, booking.shop_id)
@@ -1593,6 +1727,10 @@ def get_bookings_df(
                     "status": b.status,
                     "created_at": b.created_at,
                     "completed_at": b.completed_at,
+                    "cancelled_at": b.cancelled_at,
+                    "cancelled_by": b.cancelled_by,
+                    "late_cancel": bool(b.late_cancel),
+                    "no_show_at": b.no_show_at,
                     "quantity": b.quantity,
                     "total_price": float(b.total_price),
                     "original_total": float(b.original_total or b.total_price),
@@ -1617,7 +1755,8 @@ def get_bookings_df(
 
 
 BOOKING_COLUMNS = [
-    "id", "pickup_code", "display_code", "status", "created_at", "completed_at", "quantity", "total_price",
+    "id", "pickup_code", "display_code", "status", "created_at", "completed_at", "cancelled_at", "cancelled_by",
+    "late_cancel", "no_show_at", "quantity", "total_price",
     "original_total", "saved_kzt", "weight_kg", "product_id", "product_name", "category", "is_surprise_box",
     "shop_id", "shop_name", "shop_address", "shop_hours", "shop_phone", "shop_lat", "shop_lon", "buyer_id",
     "buyer_name",

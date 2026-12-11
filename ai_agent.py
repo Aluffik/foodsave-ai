@@ -29,6 +29,9 @@ from dietary import parse_allergens
 from last_call import almaty_now, window_status
 from geo_utils import ALMATY_CENTER, get_nearby_shops, resolve_location
 from ml_model import build_inventory_forecast_df
+from esg import report_for as esg_report_for
+from reliability import buyer_reliability
+from donations import donation_summary, donations_df
 from forecast_context import days_to_ramadan, factor_for, next_ramadan, sunset, week_context
 
 load_dotenv()
@@ -51,6 +54,8 @@ SHOP_SYSTEM_INSTRUCTION = """Ты — FoodSave Assistant, ИИ-ассистен�
 - Истекающие товары → `get_expiring_products`. Прогноз по товару → `get_demand_forecast`.
 - Ручная скидка → `apply_discount`. Автоматическая уценка по сроку годности (2 дня → 30%, 1 день → 50%) → `apply_smart_auto_discounts`.
 - Статистика потерь и выручки → `get_waste_analytics`. Заказ поставщикам → `get_supplier_order_plan`.
+- Пожертвования фондам и фудбанкам (сколько передано, кому, открытые предложения) → `get_donation_report`. Предложить остатки и подтвердить передачу по коду партнёр может в разделе «Пожертвования».
+- ESG-отчёт заведения (спасённые кг, CO₂, уровень партнёра, номер сертификата) → `get_esg_report`. PDF-сертификат и наклейку партнёр скачивает в разделе «ESG и наклейка».
 - Праздники, Рамадан (ифтар, ифтар-боксы), погода и как они меняют спрос на неделе → `get_demand_context`. Прогнозы уже включают эти поправки (`context_effect_pct`, `context_reasons`); объясняй их причины.
 - После действий кратко резюмируй: что изменилось (старые/новые цены в ₸, скидки) и что рекомендуешь."""
 
@@ -61,6 +66,7 @@ BUYER_SYSTEM_INSTRUCTION = """Ты — ИИ-Шеф платформы FoodSave A
 - Поиск ближайших предложений → `find_nearest_deals` (район Алматы, ориентир или координаты "lat, lon").
 - Халал или «без глютена / молока / орехов…» → `find_nearest_deals` с `halal_only` и `exclude_allergens` (коды: gluten, milk, eggs, nuts, soy, fish, sesame). Напоминай, что метки ставит заведение, а при сильной аллергии состав стоит уточнить на кассе.
 - «Что ещё успею забрать?» → `find_nearest_deals`: у каждого заведения есть `pickup_status` (open/soon/later/closed по времени Алматы) и минуты до закрытия выдачи `pickup_closes_in_min`. Сначала предлагай открытые с ближайшим закрытием.
+- Надёжность покупателя (неявки, лимиты броней) есть в ответе `get_my_active_bookings` → `reliability`. Если бронь не создаётся из-за лимита, объясни, как его вернуть: забирать заказы вовремя и отменять заранее.
 - Рецепты из продуктов → `suggest_recipes_for_products`. Если покупатель не назвал продукты, возьми их из `get_my_active_bookings`.
 - Не выдумывай заведения и цены — используй только данные инструментов.
 - Если инструмент вернул ошибку или пустой список — честно скажи об этом и предложи увеличить радиус. Никогда не называй заведения, которых нет в ответе инструмента."""
@@ -401,7 +407,9 @@ def get_my_active_bookings() -> dict[str, Any]:
         }
         for _, r in df.iterrows()
     ]
-    res = {"count": len(items), "bookings": items}
+    rel = buyer_reliability(int(_CONTEXT["user_id"]))
+    res = {"count": len(items), "bookings": items,
+           "reliability": {k: rel[k] for k in ("score", "title", "max_active", "max_boxes", "no_shows", "late_cancels")}}
     _record_tool_call("get_my_active_bookings", {}, res)
     return res
 
@@ -445,6 +453,37 @@ def get_demand_context() -> dict[str, Any]:
     return res
 
 
+def get_esg_report(period: str = "Y") -> dict[str, Any]:
+    """ESG-показатели заведения: спасённые кг, CO₂, порции, заказы, выручка, уровень партнёра и номер сертификата.
+
+    Args:
+        period: 'Y' — за 12 месяцев, 'T' — с начала года, 'C' — прошлый календарный год.
+    """
+    shop_id = _current_shop_id()
+    if shop_id is None:
+        return _shop_only_error("get_esg_report", {"period": period})
+    kind = period if period in ("Y", "T", "C") else "Y"
+    rep, cert = esg_report_for(shop_id, kind, almaty_now().date())
+    res = {**{k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in rep.items()}, "certificate_id": cert,
+           "currency": "KZT"}
+    _record_tool_call("get_esg_report", {"period": kind}, res)
+    return res
+
+
+def get_donation_report() -> dict[str, Any]:
+    """Пожертвования заведения фондам: передано (кг, ₸ по базовой цене, порции, CO₂), по организациям, открытые предложения."""
+    shop_id = _current_shop_id()
+    if shop_id is None:
+        return _shop_only_error("get_donation_report", {})
+    df = donations_df(shop_id=shop_id)
+    live = df[df["status"].isin(["offered", "accepted"])] if not df.empty else df
+    res = {**donation_summary(shop_id=shop_id), "currency": "KZT",
+           "open_offers": [{"product": r["product_name"], "quantity": r["quantity"], "status": r["status"],
+                            "charity": r["charity_name"] or None} for r in live.to_dict("records")]}
+    _record_tool_call("get_donation_report", {}, res)
+    return res
+
+
 SHOP_TOOLS = [
     get_expiring_products,
     get_demand_forecast,
@@ -453,6 +492,8 @@ SHOP_TOOLS = [
     get_waste_analytics,
     get_supplier_order_plan,
     get_demand_context,
+    get_esg_report,
+    get_donation_report,
 ]
 BUYER_TOOLS = [find_nearest_deals, get_my_active_bookings, suggest_recipes_for_products]
 
