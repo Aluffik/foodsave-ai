@@ -30,6 +30,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     create_engine,
     func,
@@ -37,6 +38,9 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
+
+from dietary import demo_or_inferred, format_allergens, parse_allergens
+from eco_league import DISTRICTS, assign_district
 
 load_dotenv()
 
@@ -59,36 +63,24 @@ ECO_POINTS_PER_ORDER = 10
 ECO_POINTS_PER_KG = 5
 
 SURPRISE_BOX_CATEGORY = "Сюрприз-бокс"
-from sqlalchemy.pool import NullPool
 
 
 def get_database_url() -> str:
     """Return normalized database URL from environment, defaulting to SQLite."""
     url = os.getenv("DATABASE_URL", "sqlite:///foodsave.db").strip()
     if url.startswith("postgres://"):
-        url = url.replace("postgres://", "postgresql+psycopg2://", 1)
-    elif url.startswith("postgresql://"):
-        url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
-    elif url.startswith("postgresql+psycopg://"):
-        url = url.replace("postgresql+psycopg://", "postgresql+psycopg2://", 1)
+        url = url.replace("postgres://", "postgresql://", 1)
     return url
 
 
 DATABASE_URL = get_database_url()
 _IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
-if _IS_SQLITE:
-    engine = create_engine(
-        DATABASE_URL,
-        connect_args={"check_same_thread": False},
-    )
-else:
-    engine = create_engine(
-        DATABASE_URL,
-        poolclass=NullPool,
-        pool_pre_ping=True,
-    )
-
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if _IS_SQLITE else {},
+    pool_pre_ping=True,
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -113,6 +105,7 @@ class User(Base):
     longitude = Column(Float, nullable=True)
     working_hours = Column(String(40), nullable=True)
     phone = Column(String(40), nullable=True)
+    district = Column(String(40), nullable=True)  # Almaty district of a venue (eco-leagues), see eco_league.py
     eco_points = Column(Integer, nullable=False, default=0)
     is_verified = Column(Boolean, nullable=False, default=False)
     is_active = Column(Boolean, nullable=False, default=True)
@@ -139,11 +132,26 @@ class Product(Base):
     expiry_days_left = Column(Integer, default=7, nullable=False)
     is_surprise_box = Column(Boolean, default=False, nullable=False)
     unit_weight_kg = Column(Float, default=0.5, nullable=False)  # for ESG / CO₂ metrics
+    is_halal = Column(Boolean, default=False, nullable=False)  # declared by the venue
+    allergens = Column(String(120), default="", nullable=False)  # comma-separated codes, see dietary.py
 
     owner = relationship("User", back_populates="products")
     sales_records = relationship(
         "SalesHistory", back_populates="product", cascade="all, delete-orphan"
     )
+
+
+class ProductPhoto(Base):
+    """Venue's own photo of a product (small JPEG data URI, ≤ ~70 KB).
+
+    Kept in its own table so product listings, ML and CSV exports never load image data.
+    """
+
+    __tablename__ = "product_photos"
+
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), primary_key=True)
+    data_uri = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
 
 
 class SalesHistory(Base):
@@ -178,6 +186,52 @@ class Booking(Base):
     completed_at = Column(DateTime, nullable=True)
 
 
+
+class Review(Base):
+    """Buyer's review of a picked-up order: venue rating 1–5, box honesty 1–5 (boxes only), text, photo."""
+
+    __tablename__ = "reviews"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    booking_id = Column(Integer, ForeignKey("bookings.id", ondelete="SET NULL"), nullable=True, unique=True)
+    buyer_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    shop_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    product_name = Column(String(150), nullable=False, default="")  # snapshot: the product may be deleted later
+    is_box = Column(Boolean, nullable=False, default=False)
+    rating = Column(Integer, nullable=False)
+    honesty = Column(Integer, nullable=True)  # «did the box match its description and price?»
+    text = Column(String(600), nullable=False, default="")
+    photo = Column(Text, nullable=True)  # small JPEG data URI
+    is_hidden = Column(Boolean, nullable=False, default=False)  # hidden by an admin
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+
+
+# Waitlist entry states
+WAIT_WAITING = "waiting"      # in the queue for the venue's next surprise box
+WAIT_OFFERED = "offered"      # a box unit is held for this buyer until hold_until
+WAIT_BOOKED = "booked"        # the buyer booked the held box
+WAIT_EXPIRED = "expired"      # the hold ran out; the box went to the next in line
+WAIT_CANCELLED = "cancelled"  # the buyer left the queue
+WAIT_LIVE = (WAIT_WAITING, WAIT_OFFERED)
+WAITLIST_HOLD_MINUTES = 30
+
+
+class WaitlistEntry(Base):
+    """A buyer queued for a venue's next surprise box (first come, first served)."""
+
+    __tablename__ = "waitlist_entries"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    buyer_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    shop_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    status = Column(String(12), nullable=False, default=WAIT_WAITING, index=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True)  # held box
+    booking_id = Column(Integer, ForeignKey("bookings.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+    offered_at = Column(DateTime, nullable=True)
+    hold_until = Column(DateTime, nullable=True)
+
+
 # --------------------------------------------------------------------------------------
 # Session / schema helpers
 # --------------------------------------------------------------------------------------
@@ -200,16 +254,109 @@ def _migrate_legacy_schema() -> None:
         conn.execute(text("DROP TABLE IF EXISTS products"))
 
 
+# --------------------------------------------------------------------------------------
+# Versioned migrations: each runs once, is recorded in ``schema_migrations`` and only adds
+# columns / fills new columns, so existing data is never lost. Works on SQLite and PostgreSQL.
+# --------------------------------------------------------------------------------------
+def _columns(conn, table: str) -> set[str]:
+    return {c["name"] for c in inspect(conn).get_columns(table)}
+
+
+def _m001_product_dietary_columns(conn) -> None:
+    """products.is_halal BOOLEAN, products.allergens VARCHAR(120)."""
+    cols = _columns(conn, "products")
+    false = "0" if _IS_SQLITE else "FALSE"
+    if "is_halal" not in cols:
+        conn.execute(text(f"ALTER TABLE products ADD COLUMN is_halal BOOLEAN NOT NULL DEFAULT {false}"))
+    if "allergens" not in cols:
+        conn.execute(text("ALTER TABLE products ADD COLUMN allergens VARCHAR(120) NOT NULL DEFAULT ''"))
+
+
+def _m002_backfill_dietary_tags(conn) -> None:
+    """Label existing products: demo catalogue explicitly, others — allergens guessed from the name.
+
+    Halal is set only for the known demo catalogue; for any other product it stays FALSE
+    until the venue declares it.
+    """
+    rows = conn.execute(
+        text("SELECT id, name, COALESCE(description, ''), category FROM products WHERE allergens = ''")
+    ).fetchall()
+    for pid, name, desc, category in rows:
+        allergens, halal = demo_or_inferred(name, desc, category)
+        conn.execute(
+            text("UPDATE products SET allergens = :a, is_halal = :h WHERE id = :id"),
+            {"a": format_allergens(allergens), "h": bool(halal), "id": pid},
+        )
+
+
+def _m003_product_photos_table(conn) -> None:
+    """New table product_photos (product_id → data URI); existing tables are untouched."""
+    ProductPhoto.__table__.create(bind=conn, checkfirst=True)
+
+
+def _m004_waitlist_table(conn) -> None:
+    """New table waitlist_entries for the surprise-box queue; existing tables are untouched."""
+    WaitlistEntry.__table__.create(bind=conn, checkfirst=True)
+
+
+def _m005_reviews_table(conn) -> None:
+    """New table reviews; existing tables are untouched."""
+    Review.__table__.create(bind=conn, checkfirst=True)
+
+
+def _m006_user_district(conn) -> None:
+    """users.district VARCHAR(40); venues get the district nearest to their coordinates."""
+    if "district" not in _columns(conn, "users"):
+        conn.execute(text("ALTER TABLE users ADD COLUMN district VARCHAR(40)"))
+    rows = conn.execute(text(
+        "SELECT id, latitude, longitude FROM users WHERE role = :r AND district IS NULL AND latitude IS NOT NULL"
+    ), {"r": ROLE_SHOP}).fetchall()
+    for uid, lat, lon in rows:
+        conn.execute(text("UPDATE users SET district = :d WHERE id = :id"),
+                     {"d": assign_district(float(lat), float(lon)), "id": uid})
+
+
+MIGRATIONS: list[tuple[str, Any]] = [
+    ("001_product_dietary_columns", _m001_product_dietary_columns),
+    ("002_backfill_dietary_tags", _m002_backfill_dietary_tags),
+    ("003_product_photos_table", _m003_product_photos_table),
+    ("004_waitlist_table", _m004_waitlist_table),
+    ("005_reviews_table", _m005_reviews_table),
+    ("006_user_district", _m006_user_district),
+]
+
+
+def run_migrations() -> list[str]:
+    """Apply pending migrations in order; returns the ids applied now."""
+    applied_now: list[str] = []
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "id VARCHAR(80) PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"
+        ))
+        done = {r[0] for r in conn.execute(text("SELECT id FROM schema_migrations"))}
+    for mig_id, fn in MIGRATIONS:
+        if mig_id in done:
+            continue
+        with engine.begin() as conn:  # one transaction per migration
+            fn(conn)
+            conn.execute(text("INSERT INTO schema_migrations (id, applied_at) VALUES (:id, :ts)"),
+                         {"id": mig_id, "ts": datetime.now()})
+        applied_now.append(mig_id)
+    return applied_now
+
+
 _DB_READY = False
 
 
 def init_db() -> None:
-    """Create database tables if they do not exist (migrating the legacy schema once)."""
+    """Create tables if they do not exist, then apply pending migrations (once per process)."""
     global _DB_READY
     if _DB_READY:
         return
     _migrate_legacy_schema()
     Base.metadata.create_all(bind=engine)
+    run_migrations()
     _DB_READY = True
 
 
@@ -276,6 +423,7 @@ def user_to_dict(user: User) -> dict[str, Any]:
         "longitude": user.longitude,
         "working_hours": user.working_hours,
         "phone": user.phone,
+        "district": user.district,
         "eco_points": int(user.eco_points or 0),
         "is_verified": bool(user.is_verified),
         "is_active": bool(user.is_active),
@@ -333,6 +481,7 @@ def create_user(
             longitude=longitude,
             working_hours=(working_hours or "").strip() or None,
             phone=(phone or "").strip() or None,
+            district=assign_district(latitude, longitude) if role == ROLE_SHOP else None,
             eco_points=int(eco_points),
             is_verified=bool(verified),
             is_active=True,
@@ -378,13 +527,15 @@ def get_user_by_username(username: str) -> dict[str, Any] | None:
 
 def update_shop_profile(user_id: int, **fields: Any) -> dict[str, Any]:
     """Update editable profile fields of a venue (address, coordinates, hours, phone...)."""
-    allowed = {"organization_name", "address", "latitude", "longitude", "working_hours", "phone"}
+    allowed = {"organization_name", "address", "latitude", "longitude", "working_hours", "phone", "district"}
     with session_scope() as session:
         user = session.get(User, int(user_id))
         if not user:
             raise ValueError("Пользователь не найден.")
         for key, value in fields.items():
             if key in allowed:
+                if key == "district" and value not in DISTRICTS:
+                    raise ValueError("Неизвестный район Алматы.")
                 setattr(user, key, value)
         return user_to_dict(user)
 
@@ -422,6 +573,7 @@ def get_shops(verified_only: bool = True) -> list[dict[str, Any]]:
         if verified_only:
             query = query.filter(User.is_verified.is_(True))
         shops = []
+        ratings = get_shop_ratings()
         for shop in query.order_by(User.id).all():
             deals = [
                 p
@@ -433,6 +585,9 @@ def get_shops(verified_only: bool = True) -> list[dict[str, Any]]:
             data["boxes_count"] = sum(1 for p in deals if p.is_surprise_box)
             data["max_discount"] = max((int(p.discount_percent) for p in deals), default=0)
             data["min_price"] = min((float(p.unit_price) for p in deals), default=0.0)
+            r = ratings.get(shop.id, {})
+            data["rating"], data["reviews_count"] = r.get("rating", 0.0), r.get("count", 0)
+            data["box_honesty"], data["honesty_count"] = r.get("honesty"), r.get("honesty_count", 0)
             shops.append(data)
     return shops
 
@@ -479,6 +634,8 @@ def _product_row(p: Product) -> dict[str, Any]:
         "expiry_days_left": int(p.expiry_days_left),
         "is_surprise_box": bool(p.is_surprise_box),
         "unit_weight_kg": float(p.unit_weight_kg or 0.5),
+        "is_halal": bool(p.is_halal),
+        "allergens": parse_allergens(p.allergens),
     }
 
 
@@ -493,10 +650,15 @@ def get_all_products_df(owner_id: int | None = None) -> pd.DataFrame:
     return pd.DataFrame(data)
 
 
-def get_marketplace_df() -> pd.DataFrame:
-    """Discounted items and surprise boxes in stock at verified, active venues."""
+def get_marketplace_df(buyer_id: int | None = None) -> pd.DataFrame:
+    """Discounted items and surprise boxes in stock at verified, active venues.
+
+    Box units held for queued buyers are not offered to others; ``buyer_id`` still sees its own hold.
+    """
     init_db()
     with session_scope() as session:
+        _process_waitlist(session)
+        holds = _active_holds(session, datetime.now(), exclude_buyer=buyer_id)
         rows = (
             session.query(Product, User)
             .join(User, Product.owner_id == User.id)
@@ -511,6 +673,10 @@ def get_marketplace_df() -> pd.DataFrame:
         data = []
         for p, shop in rows:
             row = _product_row(p)
+            if holds.get(p.id):
+                row["current_stock"] = round(float(row["current_stock"]) - holds[p.id], 2)
+                if row["current_stock"] < 1:
+                    continue
             row.update(
                 {
                     "shop_id": shop.id,
@@ -523,7 +689,15 @@ def get_marketplace_df() -> pd.DataFrame:
                 }
             )
             data.append(row)
-    return pd.DataFrame(data)
+    df = pd.DataFrame(data)
+    if not df.empty:
+        photos = get_product_photos(df["id"].tolist())
+        df["photo"] = df["id"].map(lambda i: photos.get(int(i), ""))
+        ratings = get_shop_ratings()
+        df["shop_rating"] = df["shop_id"].map(lambda s: ratings.get(int(s), {}).get("rating", 0.0))
+        df["shop_reviews"] = df["shop_id"].map(lambda s: ratings.get(int(s), {}).get("count", 0))
+        df["box_honesty"] = df["shop_id"].map(lambda s: ratings.get(int(s), {}).get("honesty") or 0.0)
+    return df
 
 
 def get_product(product_id: int) -> dict[str, Any] | None:
@@ -602,7 +776,11 @@ def update_product_inventory(
         product.expiry_days_left = max(0, int(expiry_days_left))
         if discount_percent is not None:
             _apply_discount_to(product, discount_percent)
-        return _product_row(product)
+        row = _product_row(product)
+        if product.is_surprise_box:
+            session.flush()
+            row["waitlist_offered"] = _process_waitlist(session, product.owner_id)
+        return row
 
 
 def set_product_discount(product_id: int, discount_percent: int, owner_id: int | None = None) -> dict[str, Any]:
@@ -613,11 +791,70 @@ def set_product_discount(product_id: int, discount_percent: int, owner_id: int |
         return _product_row(product)
 
 
+def set_product_dietary(
+    product_id: int, is_halal: bool, allergens: list[str] | str, owner_id: int | None = None
+) -> dict[str, Any]:
+    """Set the halal mark and allergens of a product (ownership-checked)."""
+    with session_scope() as session:
+        product = _get_owned_product(session, product_id, owner_id)
+        product.is_halal = bool(is_halal)
+        product.allergens = format_allergens(parse_allergens(allergens))
+        return _product_row(product)
+
+
+PHOTO_PREFIX = "data:image/jpeg;base64,"
+PHOTO_MAX_CHARS = 120_000
+
+
+def set_product_photo(product_id: int, data_uri: str, owner_id: int | None = None) -> None:
+    """Attach (or replace) the venue's photo of a product. Only small JPEG data URIs are accepted."""
+    if not data_uri.startswith(PHOTO_PREFIX) or len(data_uri) > PHOTO_MAX_CHARS:
+        raise ValueError("Неподходящее фото: нужен JPEG до ~80 КБ.")
+    with session_scope() as session:
+        product = _get_owned_product(session, product_id, owner_id)
+        photo = session.get(ProductPhoto, product.id)
+        if photo:
+            photo.data_uri = data_uri
+        else:
+            session.add(ProductPhoto(product_id=product.id, data_uri=data_uri))
+
+
+def remove_product_photo(product_id: int, owner_id: int | None = None) -> None:
+    """Go back to the stock category photo."""
+    with session_scope() as session:
+        product = _get_owned_product(session, product_id, owner_id)
+        session.query(ProductPhoto).filter(ProductPhoto.product_id == product.id).delete()
+
+
+def get_product_photos(product_ids: list[int] | None = None, owner_id: int | None = None) -> dict[int, str]:
+    """{product_id: data URI} for the given products or all products of a venue."""
+    init_db()
+    with session_scope() as session:
+        q = session.query(ProductPhoto.product_id, ProductPhoto.data_uri)
+        if owner_id is not None:
+            q = q.join(Product, Product.id == ProductPhoto.product_id).filter(Product.owner_id == int(owner_id))
+        if product_ids is not None:
+            ids = [int(i) for i in product_ids]
+            if not ids:
+                return {}
+            q = q.filter(ProductPhoto.product_id.in_(ids))
+        return {int(pid): uri for pid, uri in q.all()}
+
+
 def delete_product(product_id: int, owner_id: int | None = None) -> None:
     """Remove a product (and its history / bookings) from the catalog."""
     with session_scope() as session:
         product = _get_owned_product(session, product_id, owner_id)
+        booking_ids = [i for (i,) in session.query(Booking.id).filter(Booking.product_id == product.id)]
+        if booking_ids:  # reviews describe the venue, so they stay
+            session.query(Review).filter(Review.booking_id.in_(booking_ids)).update(
+                {Review.booking_id: None}, synchronize_session=False)
         session.query(Booking).filter(Booking.product_id == product.id).delete()
+        session.query(ProductPhoto).filter(ProductPhoto.product_id == product.id).delete()
+        for e in session.query(WaitlistEntry).filter(WaitlistEntry.product_id == product.id).all():
+            if e.status == WAIT_OFFERED:  # back to the head of the queue
+                e.status, e.offered_at, e.hold_until = WAIT_WAITING, None, None
+            e.product_id = None
         session.delete(product)
 
 
@@ -752,6 +989,8 @@ def add_new_product(
     unit_weight_kg: float = 0.5,
     discount_percent: int = 0,
     is_surprise_box: bool = False,
+    is_halal: bool = False,
+    allergens: list[str] | str | None = None,
 ) -> dict[str, Any]:
     """Create a new product in a venue's catalog (price in ₸)."""
     clean_name = name.strip()
@@ -775,6 +1014,8 @@ def add_new_product(
             expiry_days_left=max(0, int(expiry_days_left)),
             is_surprise_box=bool(is_surprise_box),
             unit_weight_kg=max(0.05, float(unit_weight_kg)),
+            is_halal=bool(is_halal),
+            allergens=format_allergens(parse_allergens(allergens)),
         )
         if discount_percent:
             _apply_discount_to(product, discount_percent)
@@ -791,13 +1032,15 @@ def create_surprise_box(
     quantity: int,
     description: str,
     unit_weight_kg: float = 1.5,
+    is_halal: bool = False,
+    allergens: list[str] | str | None = None,
 ) -> dict[str, Any]:
     """Create a «Magic Box» from leftovers of the day (valid for today's pickup)."""
     pct = max(30, min(70, int(discount_percent)))
     name = title.strip() or "Сюрприз-бокс"
     if not name.lower().startswith("сюрприз"):
         name = f"Сюрприз-бокс «{name}»"
-    return add_new_product(
+    created = add_new_product(
         owner_id=owner_id,
         name=name,
         category=SURPRISE_BOX_CATEGORY,
@@ -808,7 +1051,16 @@ def create_surprise_box(
         unit_weight_kg=unit_weight_kg,
         discount_percent=pct,
         is_surprise_box=True,
+        is_halal=is_halal,
+        allergens=allergens,
     )
+    created["waitlist_offered"] = process_waitlist(owner_id)
+    return created
+
+
+def _csv_bool(value: Any) -> bool:
+    """CSV flag: 1 / true / yes / да / иә → True."""
+    return str(value).strip().casefold() in {"1", "true", "yes", "да", "иә", "y"}
 
 
 def import_csv_data(df: pd.DataFrame, owner_id: int) -> dict[str, int]:
@@ -843,6 +1095,10 @@ def import_csv_data(df: pd.DataFrame, owner_id: int) -> dict[str, int]:
                     discount_percent=0,
                     current_stock=float(row.get("current_stock", 20.0) or 20.0),
                     expiry_days_left=int(row.get("expiry_days_left", 5) or 5),
+                    is_halal=_csv_bool(row.get("is_halal")),
+                    allergens=format_allergens(parse_allergens(
+                        row.get("allergens") if isinstance(row.get("allergens"), str) else None
+                    )),
                 )
                 session.add(product)
                 session.flush()
@@ -872,6 +1128,290 @@ def import_csv_data(df: pd.DataFrame, owner_id: int) -> dict[str, int]:
                 )
                 inserted += 1
     return {"inserted_rows": inserted, "updated_rows": updated, "created_products": created_products}
+
+
+# --------------------------------------------------------------------------------------
+# Reviews and ratings
+# --------------------------------------------------------------------------------------
+REVIEW_TEXT_MAX = 600
+
+
+def submit_review(
+    buyer_id: int,
+    booking_id: int,
+    rating: int,
+    text: str = "",
+    honesty: int | None = None,
+    photo: str | None = None,
+) -> dict[str, Any]:
+    """Create or update the review of a picked-up order (only its buyer, only after pickup)."""
+    rating = int(rating)
+    if not 1 <= rating <= 5:
+        raise ValueError("Оценка должна быть от 1 до 5.")
+    if photo and (not photo.startswith(PHOTO_PREFIX) or len(photo) > PHOTO_MAX_CHARS):
+        raise ValueError("Неподходящее фото: нужен JPEG до ~80 КБ.")
+    with session_scope() as session:
+        booking = session.get(Booking, int(booking_id))
+        if not booking or booking.buyer_id != int(buyer_id):
+            raise ValueError("Бронирование не найдено.")
+        if booking.status != BOOKING_COMPLETED:
+            raise ValueError("Отзыв можно оставить только после получения заказа.")
+        product = session.get(Product, booking.product_id)
+        is_box = bool(product and product.is_surprise_box)
+        if is_box and honesty is not None and not 1 <= int(honesty) <= 5:
+            raise ValueError("Оценка должна быть от 1 до 5.")
+        review = session.query(Review).filter(Review.booking_id == booking.id).first()
+        if review is None:
+            review = Review(booking_id=booking.id, buyer_id=booking.buyer_id, shop_id=booking.shop_id)
+            session.add(review)
+        review.product_name = product.name if product else (review.product_name or "")
+        review.is_box = is_box
+        review.rating = rating
+        review.honesty = int(honesty) if is_box and honesty is not None else None
+        review.text = (text or "").strip()[:REVIEW_TEXT_MAX]
+        if photo is not None:  # None keeps the old photo, "" removes it
+            review.photo = photo or None
+        session.flush()
+        return {"id": review.id, "rating": review.rating, "honesty": review.honesty}
+
+
+def get_buyer_reviews(buyer_id: int) -> dict[int, dict[str, Any]]:
+    """{booking_id: review} of one buyer."""
+    init_db()
+    with session_scope() as session:
+        return {
+            int(r.booking_id): {"id": r.id, "rating": r.rating, "honesty": r.honesty, "text": r.text,
+                                "has_photo": bool(r.photo), "is_hidden": bool(r.is_hidden)}
+            for r in session.query(Review).filter(Review.buyer_id == int(buyer_id), Review.booking_id.isnot(None))
+        }
+
+
+def get_shop_ratings() -> dict[int, dict[str, Any]]:
+    """{shop_id: {rating, count, honesty, honesty_count}} from visible reviews."""
+    init_db()
+    with session_scope() as session:
+        rows = (session.query(Review.shop_id, func.avg(Review.rating), func.count(Review.id),
+                              func.avg(Review.honesty), func.count(Review.honesty))
+                .filter(Review.is_hidden.is_(False)).group_by(Review.shop_id).all())
+        return {
+            int(sid): {"rating": round(float(avg), 1), "count": int(n),
+                       "honesty": round(float(h), 1) if h is not None else None, "honesty_count": int(hn)}
+            for sid, avg, n, h, hn in rows
+        }
+
+
+def get_shop_reviews(shop_id: int, include_hidden: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+    """Latest reviews of a venue, newest first. Buyers are shown by login only."""
+    init_db()
+    with session_scope() as session:
+        q = (session.query(Review, User.username).join(User, Review.buyer_id == User.id)
+             .filter(Review.shop_id == int(shop_id)))
+        if not include_hidden:
+            q = q.filter(Review.is_hidden.is_(False))
+        return [
+            {"id": r.id, "author": (name or "").capitalize(), "product_name": r.product_name, "is_box": bool(r.is_box),
+             "rating": r.rating, "honesty": r.honesty, "text": r.text, "photo": r.photo or "",
+             "is_hidden": bool(r.is_hidden), "created_at": r.created_at}
+            for r, name in q.order_by(Review.created_at.desc()).limit(int(limit)).all()
+        ]
+
+
+def list_reviews_df() -> pd.DataFrame:
+    """All reviews for moderation (without photo data)."""
+    init_db()
+    with session_scope() as session:
+        rows = (session.query(Review, User.username).join(User, Review.buyer_id == User.id)
+                .order_by(Review.created_at.desc()).all())
+        shops = {u.id: (u.organization_name or u.username) for u in session.query(User).filter(User.role == ROLE_SHOP)}
+        data = [{"id": r.id, "created_at": r.created_at, "shop_name": shops.get(r.shop_id, "—"), "buyer_name": name,
+                 "product_name": r.product_name, "rating": r.rating, "honesty": r.honesty, "text": r.text,
+                 "has_photo": bool(r.photo), "is_hidden": bool(r.is_hidden)} for r, name in rows]
+    return pd.DataFrame(data, columns=["id", "created_at", "shop_name", "buyer_name", "product_name", "rating",
+                                       "honesty", "text", "has_photo", "is_hidden"])
+
+
+def set_review_hidden(review_id: int, hidden: bool) -> None:
+    """Admin moderation: hide / show a review (it stays in the database)."""
+    with session_scope() as session:
+        review = session.get(Review, int(review_id))
+        if not review:
+            raise ValueError("Отзыв не найден.")
+        review.is_hidden = bool(hidden)
+
+
+# --------------------------------------------------------------------------------------
+# Waitlist for surprise boxes
+# --------------------------------------------------------------------------------------
+def _active_holds(session: Session, now: datetime, exclude_buyer: int | None = None) -> dict[int, int]:
+    """{product_id: units held for queued buyers} (holds of ``exclude_buyer`` are not counted)."""
+    q = session.query(WaitlistEntry.product_id, func.count(WaitlistEntry.id)).filter(
+        WaitlistEntry.status == WAIT_OFFERED, WaitlistEntry.hold_until > now, WaitlistEntry.product_id.isnot(None))
+    if exclude_buyer is not None:
+        q = q.filter(WaitlistEntry.buyer_id != int(exclude_buyer))
+    return {int(pid): int(n) for pid, n in q.group_by(WaitlistEntry.product_id).all()}
+
+
+def _process_waitlist(session: Session, shop_id: int | None = None, now: datetime | None = None) -> int:
+    """Expire stale holds, then hold free box units for the next buyers in line. Returns new offers."""
+    now = now or datetime.now()
+    stale = session.query(WaitlistEntry).filter(WaitlistEntry.status == WAIT_OFFERED, WaitlistEntry.hold_until <= now)
+    if shop_id is not None:
+        stale = stale.filter(WaitlistEntry.shop_id == int(shop_id))
+    for e in stale.all():
+        e.status = WAIT_EXPIRED
+    session.flush()
+
+    shops_q = session.query(WaitlistEntry.shop_id).filter(WaitlistEntry.status == WAIT_WAITING).distinct()
+    if shop_id is not None:
+        shops_q = shops_q.filter(WaitlistEntry.shop_id == int(shop_id))
+    offered = 0
+    for (sid,) in shops_q.all():
+        holds = _active_holds(session, now)
+        boxes = (session.query(Product)
+                 .filter(Product.owner_id == sid, Product.is_surprise_box.is_(True), Product.current_stock >= 1)
+                 .order_by(Product.id).all())
+        queue = (session.query(WaitlistEntry)
+                 .filter(WaitlistEntry.shop_id == sid, WaitlistEntry.status == WAIT_WAITING)
+                 .order_by(WaitlistEntry.created_at, WaitlistEntry.id).all())
+        for box in boxes:
+            free = int(float(box.current_stock)) - holds.get(box.id, 0)
+            while free > 0 and queue:
+                e = queue.pop(0)
+                e.status, e.product_id, e.offered_at = WAIT_OFFERED, box.id, now
+                e.hold_until = now + timedelta(minutes=WAITLIST_HOLD_MINUTES)
+                free -= 1
+                offered += 1
+    return offered
+
+
+def process_waitlist(shop_id: int | None = None) -> int:
+    """Public wrapper: run the queue for one venue (or all). Safe to call often."""
+    init_db()
+    with session_scope() as session:
+        return _process_waitlist(session, shop_id)
+
+
+def _box_available(session: Session, shop_id: int, now: datetime) -> bool:
+    holds = _active_holds(session, now)
+    return any(int(float(b.current_stock)) - holds.get(b.id, 0) >= 1
+               for b in session.query(Product).filter(Product.owner_id == int(shop_id),
+                                                      Product.is_surprise_box.is_(True)).all())
+
+
+def join_waitlist(buyer_id: int, shop_id: int) -> dict[str, Any]:
+    """Queue a buyer for the venue's next surprise box. Idempotent: returns the existing entry."""
+    with session_scope() as session:
+        buyer = session.get(User, int(buyer_id))
+        if not buyer or buyer.role != ROLE_BUYER or not buyer.is_active:
+            raise ValueError("Лист ожидания доступен только активным покупателям.")
+        shop = session.get(User, int(shop_id))
+        if not shop or shop.role != ROLE_SHOP or not shop.is_verified or not shop.is_active:
+            raise ValueError("Заведение сейчас не принимает бронирования.")
+        now = datetime.now()
+        _process_waitlist(session, shop.id, now)
+        entry = (session.query(WaitlistEntry)
+                 .filter(WaitlistEntry.buyer_id == buyer.id, WaitlistEntry.shop_id == shop.id,
+                         WaitlistEntry.status.in_(WAIT_LIVE)).first())
+        if entry is None:
+            if _box_available(session, shop.id, now):
+                raise ValueError("Боксы ещё есть — бронируйте прямо на витрине.")
+            entry = WaitlistEntry(buyer_id=buyer.id, shop_id=shop.id, status=WAIT_WAITING, created_at=now)
+            session.add(entry)
+            session.flush()
+        return {"id": entry.id, "status": entry.status, "shop_name": shop.organization_name or shop.username}
+
+
+def leave_waitlist(buyer_id: int, shop_id: int) -> None:
+    """Leave the queue (a held box goes to the next buyer)."""
+    with session_scope() as session:
+        for e in (session.query(WaitlistEntry)
+                  .filter(WaitlistEntry.buyer_id == int(buyer_id), WaitlistEntry.shop_id == int(shop_id),
+                          WaitlistEntry.status.in_(WAIT_LIVE)).all()):
+            e.status = WAIT_CANCELLED
+        session.flush()
+        _process_waitlist(session, int(shop_id))
+
+
+def get_buyer_waitlist(buyer_id: int) -> list[dict[str, Any]]:
+    """Buyer's live queue entries: venue, position (1 = next), held box and hold deadline."""
+    init_db()
+    with session_scope() as session:
+        _process_waitlist(session)
+        now = datetime.now()
+        rows = (session.query(WaitlistEntry, User)
+                .join(User, WaitlistEntry.shop_id == User.id)
+                .filter(WaitlistEntry.buyer_id == int(buyer_id), WaitlistEntry.status.in_(WAIT_LIVE))
+                .order_by(WaitlistEntry.created_at).all())
+        out = []
+        for e, shop in rows:
+            ahead = (session.query(func.count(WaitlistEntry.id))
+                     .filter(WaitlistEntry.shop_id == e.shop_id, WaitlistEntry.status == WAIT_WAITING,
+                             (WaitlistEntry.created_at < e.created_at)
+                             | ((WaitlistEntry.created_at == e.created_at) & (WaitlistEntry.id < e.id)))
+                     .scalar())
+            box = session.get(Product, e.product_id) if e.product_id else None
+            out.append({
+                "id": e.id,
+                "shop_id": e.shop_id,
+                "shop_name": shop.organization_name or shop.username,
+                "shop_address": shop.address or "",
+                "shop_hours": shop.working_hours or "",
+                "status": e.status,
+                "position": int(ahead) + 1 if e.status == WAIT_WAITING else 0,
+                "joined_at": e.created_at,
+                "product_id": box.id if box else None,
+                "product_name": box.name if box else "",
+                "unit_price": float(box.unit_price) if box else 0.0,
+                "seconds_left": max(0, int((e.hold_until - now).total_seconds())) if e.hold_until else 0,
+            })
+        return out
+
+
+def get_waitlist_counts() -> dict[int, int]:
+    """{shop_id: buyers waiting} for venues with a queue."""
+    init_db()
+    with session_scope() as session:
+        _process_waitlist(session)
+        rows = (session.query(WaitlistEntry.shop_id, func.count(WaitlistEntry.id))
+                .filter(WaitlistEntry.status == WAIT_WAITING).group_by(WaitlistEntry.shop_id).all())
+        return {int(s): int(n) for s, n in rows}
+
+
+def get_shop_waitlist_summary(shop_id: int) -> dict[str, int]:
+    """Queue numbers for a venue's own screen."""
+    init_db()
+    with session_scope() as session:
+        _process_waitlist(session, shop_id)
+        rows = dict(session.query(WaitlistEntry.status, func.count(WaitlistEntry.id))
+                    .filter(WaitlistEntry.shop_id == int(shop_id)).group_by(WaitlistEntry.status).all())
+        return {"waiting": int(rows.get(WAIT_WAITING, 0)), "offered": int(rows.get(WAIT_OFFERED, 0)),
+                "booked": int(rows.get(WAIT_BOOKED, 0)), "expired": int(rows.get(WAIT_EXPIRED, 0))}
+
+
+def get_sold_out_box_shops() -> list[dict[str, Any]]:
+    """Verified venues that sell surprise boxes but have none left right now (for «Встать в очередь»)."""
+    init_db()
+    with session_scope() as session:
+        _process_waitlist(session)
+        now = datetime.now()
+        holds = _active_holds(session, now)
+        free: dict[int, int] = {}
+        for b in session.query(Product).filter(Product.is_surprise_box.is_(True)).all():
+            free[b.owner_id] = free.get(b.owner_id, 0) + max(0, int(float(b.current_stock)) - holds.get(b.id, 0))
+        waiting = dict(session.query(WaitlistEntry.shop_id, func.count(WaitlistEntry.id))
+                       .filter(WaitlistEntry.status == WAIT_WAITING).group_by(WaitlistEntry.shop_id).all())
+        out = []
+        for sid, n in free.items():
+            if n > 0:
+                continue
+            shop = session.get(User, sid)
+            if not shop or not shop.is_verified or not shop.is_active:
+                continue
+            out.append({"shop_id": sid, "shop_name": shop.organization_name or shop.username,
+                        "shop_address": shop.address or "", "shop_hours": shop.working_hours or "",
+                        "shop_lat": shop.latitude, "shop_lon": shop.longitude,
+                        "waiting": int(waiting.get(sid, 0))})
+        return sorted(out, key=lambda s: s["shop_name"])
 
 
 # --------------------------------------------------------------------------------------
@@ -920,6 +1460,16 @@ def create_booking(buyer_id: int, product_id: int, quantity: int = 1) -> dict[st
             raise ValueError("Заведение сейчас не принимает бронирования.")
         if float(product.current_stock) < qty:
             raise ValueError(f"Недостаточно товара: осталось {int(product.current_stock)} шт.")
+        my_offer = None
+        if product.is_surprise_box:
+            now = datetime.now()
+            _process_waitlist(session, shop.id, now)
+            held_for_others = _active_holds(session, now, exclude_buyer=buyer.id).get(product.id, 0)
+            if float(product.current_stock) - held_for_others < qty:
+                raise ValueError("Оставшиеся боксы закреплены за листом ожидания. Встаньте в очередь — следующий бокс будет вашим.")
+            my_offer = (session.query(WaitlistEntry)
+                        .filter(WaitlistEntry.buyer_id == buyer.id, WaitlistEntry.shop_id == shop.id,
+                                WaitlistEntry.status.in_(WAIT_LIVE)).first())
 
         product.current_stock = round(float(product.current_stock) - qty, 2)
         booking = Booking(
@@ -934,6 +1484,8 @@ def create_booking(buyer_id: int, product_id: int, quantity: int = 1) -> dict[st
         )
         session.add(booking)
         session.flush()
+        if my_offer is not None:  # the queue did its job (a waiting entry is also closed: the buyer got a box)
+            my_offer.status, my_offer.booking_id = WAIT_BOOKED, booking.id
         return {
             "id": booking.id,
             "pickup_code": booking.pickup_code,
@@ -966,6 +1518,9 @@ def cancel_booking(booking_id: int, buyer_id: int | None = None, shop_id: int | 
         if product:
             product.current_stock = round(float(product.current_stock) + booking.quantity, 2)
         booking.status = BOOKING_CANCELLED
+        session.flush()
+        if product and product.is_surprise_box:
+            _process_waitlist(session, booking.shop_id)
 
 
 def complete_booking_by_code(shop_id: int, raw_code: str) -> dict[str, Any]:

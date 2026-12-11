@@ -11,6 +11,7 @@ import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 
 from database import get_all_products_df, get_sales_history_df
+from forecast_context import factor_for, week_context
 
 FEATURE_COLUMNS = [
     "day_of_week",
@@ -130,8 +131,13 @@ def forecast_product_demand(
     product_row: pd.Series | dict[str, Any],
     product_history_df: pd.DataFrame,
     horizon_days: int = 7,
+    context: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Forecast next N days of demand and evaluate waste risk for a single product."""
+    """Forecast next N days of demand and evaluate waste risk for a single product.
+
+    ``context`` (from forecast_context.week_context) adjusts each day by holiday, Ramadan and
+    weather rules for the product's category; the unadjusted value is kept as ``base_demand``.
+    """
     current_stock = float(product_row["current_stock"])
     expiry_days_left = int(product_row["expiry_days_left"])
     unit_price = float(product_row["unit_price"])
@@ -170,6 +176,20 @@ def forecast_product_demand(
                     "predicted_demand": round(base_pred * discount_multiplier, 2),
                 }
             )
+
+    ctx_by_date = {c["date"]: c for c in (context or [])}
+    category = str(product_row.get("category", "") or "")
+    reasons: dict[str, float] = {}
+    for d in daily_forecasts:
+        d["base_demand"] = d["predicted_demand"]
+        ctx = ctx_by_date.get(d["date"])
+        factor, effects = factor_for(category, ctx["rules"]) if ctx else (1.0, [])
+        d["context_factor"] = round(factor, 2)
+        d["reasons"] = [rule for rule, _ in effects]
+        d["predicted_demand"] = round(d["base_demand"] * factor, 2)
+        for rule, m in effects:
+            reasons.setdefault(rule, m)
+    base_7d = round(sum(d["base_demand"] for d in daily_forecasts), 1)
 
     predicted_7d = round(sum(d["predicted_demand"] for d in daily_forecasts), 1)
     avg_daily = predicted_7d / max(1, horizon_days)
@@ -226,12 +246,16 @@ def forecast_product_demand(
         "recommended_order": recommended_order,
         "recommended_action": recommended_action,
         "daily_forecast": daily_forecasts,
+        "base_7d_demand": base_7d,
+        "context_effect_pct": int(round((predicted_7d / base_7d - 1) * 100)) if base_7d else 0,
+        "context_reasons": reasons,
     }
 
 
 def build_inventory_forecast_df(
     horizon_days: int = 7,
     owner_id: int | None = None,
+    use_context: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, list[dict[str, Any]]]]:
     """Compute ML demand forecasts and waste-risk metrics for a venue (or all venues).
 
@@ -245,6 +269,7 @@ def build_inventory_forecast_df(
     if products_df.empty:
         return pd.DataFrame(), {}
 
+    context = week_context(days=horizon_days) if use_context else None
     records: list[dict[str, Any]] = []
     daily_curves: dict[str, list[dict[str, Any]]] = {}
 
@@ -254,7 +279,7 @@ def build_inventory_forecast_df(
             if not sales_df.empty
             else pd.DataFrame()
         )
-        res = forecast_product_demand(prod, p_hist, horizon_days=horizon_days)
+        res = forecast_product_demand(prod, p_hist, horizon_days=horizon_days, context=context)
         daily_curves[prod["name"]] = res["daily_forecast"]
 
         records.append(
@@ -277,6 +302,9 @@ def build_inventory_forecast_df(
                 "waste_risk_level": res["waste_risk_level"],
                 "recommended_order": res["recommended_order"],
                 "recommended_action": res["recommended_action"],
+                "base_7d_demand": res["base_7d_demand"],
+                "context_effect_pct": res["context_effect_pct"],
+                "context_reasons": ", ".join(res["context_reasons"]),
             }
         )
 

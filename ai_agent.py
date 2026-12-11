@@ -25,8 +25,11 @@ from database import (
     get_marketplace_df,
     get_waste_summary_metrics,
 )
+from dietary import parse_allergens
+from last_call import almaty_now, window_status
 from geo_utils import ALMATY_CENTER, get_nearby_shops, resolve_location
 from ml_model import build_inventory_forecast_df
+from forecast_context import days_to_ramadan, factor_for, next_ramadan, sunset, week_context
 
 load_dotenv()
 
@@ -43,24 +46,83 @@ SHOP_SYSTEM_INSTRUCTION = """Ты — FoodSave Assistant, ИИ-ассистен�
 Помогаешь управлять запасами, скидками и сокращать пищевые отходы.
 
 Правила:
-- Отвечай на русском языке, чётко и структурированно. Все суммы — в казахстанских тенге (₸), без рублей.
+- Пиши чётко и структурированно (язык ответа задан в конце инструкции). Все суммы — в казахстанских тенге (₸), без рублей.
 - Опирайся ТОЛЬКО на данные из инструментов. Не выдумывай цены и товары. Если инструмент вернул ошибку — сообщи о ней.
 - Истекающие товары → `get_expiring_products`. Прогноз по товару → `get_demand_forecast`.
 - Ручная скидка → `apply_discount`. Автоматическая уценка по сроку годности (2 дня → 30%, 1 день → 50%) → `apply_smart_auto_discounts`.
 - Статистика потерь и выручки → `get_waste_analytics`. Заказ поставщикам → `get_supplier_order_plan`.
+- Праздники, Рамадан (ифтар, ифтар-боксы), погода и как они меняют спрос на неделе → `get_demand_context`. Прогнозы уже включают эти поправки (`context_effect_pct`, `context_reasons`); объясняй их причины.
 - После действий кратко резюмируй: что изменилось (старые/новые цены в ₸, скидки) и что рекомендуешь."""
 
 BUYER_SYSTEM_INSTRUCTION = """Ты — ИИ-Шеф платформы FoodSave AI в Алматы. Помогаешь покупателю находить уценённые продукты и сюрприз-боксы рядом и готовить из них.
 
 Правила:
-- Отвечай на русском языке, дружелюбно и кратко. Цены — в тенге (₸).
+- Пиши дружелюбно и кратко (язык ответа задан в конце инструкции). Цены — в тенге (₸).
 - Поиск ближайших предложений → `find_nearest_deals` (район Алматы, ориентир или координаты "lat, lon").
+- Халал или «без глютена / молока / орехов…» → `find_nearest_deals` с `halal_only` и `exclude_allergens` (коды: gluten, milk, eggs, nuts, soy, fish, sesame). Напоминай, что метки ставит заведение, а при сильной аллергии состав стоит уточнить на кассе.
+- «Что ещё успею забрать?» → `find_nearest_deals`: у каждого заведения есть `pickup_status` (open/soon/later/closed по времени Алматы) и минуты до закрытия выдачи `pickup_closes_in_min`. Сначала предлагай открытые с ближайшим закрытием.
 - Рецепты из продуктов → `suggest_recipes_for_products`. Если покупатель не назвал продукты, возьми их из `get_my_active_bookings`.
 - Не выдумывай заведения и цены — используй только данные инструментов.
 - Если инструмент вернул ошибку или пустой список — честно скажи об этом и предложи увеличить радиус. Никогда не называй заведения, которых нет в ответе инструмента."""
 
+# Interface language → instruction appended to every system prompt / recipe prompt.
+LANG_DIRECTIVES = {
+    "ru": "Отвечай на русском языке.",
+    "kk": (
+        "ВАЖНО: пользователь выбрал казахский язык интерфейса. Отвечай на казахском языке (қазақ тілінде, "
+        "кириллица), простым и дружелюбным стилем. Названия товаров и заведений оставляй как в данных."
+    ),
+    "en": (
+        "IMPORTANT: the user selected English. Reply in English. Keep product and venue names exactly as in the data; "
+        "prices stay in Kazakhstani tenge (₸)."
+    ),
+}
+
+# User-facing service messages in the three interface languages.
+_MSG = {
+    "missing_key": {
+        "ru": "Не найден действительный `GEMINI_API_KEY`. Укажите ключ в файле `.env`, в `st.secrets` или в боковой панели, чтобы активировать ИИ-агента на базе `{model}`.",
+        "kk": "Жарамды `GEMINI_API_KEY` табылмады. `{model}` негізіндегі ИИ-агентті іске қосу үшін кілтті `.env` файлында, `st.secrets` ішінде немесе бүйірлік панельде көрсетіңіз.",
+        "en": "No valid `GEMINI_API_KEY` found. Add the key to `.env`, `st.secrets` or the sidebar to enable the AI agent on `{model}`.",
+    },
+    "rate_limit": {
+        "ru": "Превышен лимит запросов Gemini API (бесплатный тариф: несколько запросов в минуту). Подождите минуту и повторите запрос.",
+        "kk": "Gemini API сұраныс лимиті асып кетті (тегін тариф: минутына бірнеше сұраныс). Бір минут күтіп, қайталап көріңіз.",
+        "en": "Gemini API rate limit reached (free tier: a few requests per minute). Wait a minute and try again.",
+    },
+    "api_error": {
+        "ru": "Ошибка при обращении к Gemini API (`{model}`): {exc}",
+        "kk": "Gemini API-ге қосылу қатесі (`{model}`): {exc}",
+        "en": "Gemini API error (`{model}`): {exc}",
+    },
+    "done": {
+        "ru": "Запрос выполнен. Проверьте обновлённые данные.",
+        "kk": "Сұраныс орындалды. Жаңартылған деректерді тексеріңіз.",
+        "en": "Done. Please check the updated data.",
+    },
+    "pick_product": {
+        "ru": "Выберите хотя бы один продукт.",
+        "kk": "Кемінде бір өнімді таңдаңыз.",
+        "en": "Pick at least one product.",
+    },
+    "offline_note": {
+        "ru": "*Офлайн-режим ИИ-Шефа: добавьте `GEMINI_API_KEY`, чтобы получать персональные рецепты.*",
+        "kk": "*ИИ-Шеф офлайн режимде: жеке рецепттер алу үшін `GEMINI_API_KEY` қосыңыз. Үлгі рецепттер орыс тілінде.*",
+        "en": "*AI Chef offline mode: add `GEMINI_API_KEY` to get personal recipes. Template recipes are in Russian.*",
+    },
+}
+
+
+def _lang(lang: str | None) -> str:
+    return lang if lang in LANG_DIRECTIVES else "ru"
+
+
+def _msg(key: str, lang: str | None, **kw: Any) -> str:
+    return _MSG[key][_lang(lang)].format(**kw)
+
+
 # Per-turn context and tool trace (set by run_agent_turn).
-_CONTEXT: dict[str, Any] = {"user_id": None, "role": None, "api_key": None}
+_CONTEXT: dict[str, Any] = {"user_id": None, "role": None, "api_key": None, "lang": "ru"}
 _TOOL_TRACE: list[dict[str, Any]] = []
 
 
@@ -156,6 +218,9 @@ def get_demand_forecast(product_name: str) -> dict[str, Any]:
             "waste_risk_level": row["waste_risk_level"],
             "recommended_order": float(row["recommended_order"]),
             "recommended_action": row["recommended_action"],
+            "base_7d_demand_without_context": float(row["base_7d_demand"]),
+            "context_effect_pct": int(row["context_effect_pct"]),
+            "context_reasons": row["context_reasons"],
             "daily_forecast": daily_curves.get(row["name"], []),
         }
         for _, row in matches.iterrows()
@@ -246,12 +311,16 @@ def get_supplier_order_plan() -> dict[str, Any]:
 # --------------------------------------------------------------------------------------
 # Buyer tools
 # --------------------------------------------------------------------------------------
-def find_nearest_deals(district_or_coords: str, max_km: int = 5) -> dict[str, Any]:
+def find_nearest_deals(
+    district_or_coords: str, max_km: int = 5, halal_only: bool = False, exclude_allergens: str = ""
+) -> dict[str, Any]:
     """Ищет ближайшие заведения Алматы с активными скидками и сюрприз-боксами.
 
     Args:
         district_or_coords: Район/ориентир Алматы (например, 'Арбат', 'Достык', 'КазНУ') или координаты 'lat, lon'.
         max_km: Радиус поиска в целых километрах (1–15).
+        halal_only: True — только товары, которые заведение отметило как халал.
+        exclude_allergens: Аллергены, которых не должно быть, через запятую. Коды: gluten, milk, eggs, nuts, soy, fish, sesame.
     """
     # Integer annotation on purpose: the SDK rejects JSON integers (e.g. 3) for a `float` parameter.
     radius = max(1.0, min(15.0, float(max_km)))
@@ -259,9 +328,21 @@ def find_nearest_deals(district_or_coords: str, max_km: int = 5) -> dict[str, An
     lat, lon, label = resolved if resolved else (*ALMATY_CENTER, "Центр Алматы")
     shops = get_nearby_shops(lat, lon, radius)
     market = get_marketplace_df()
+    excluded = set(parse_allergens(exclude_allergens))
+    if not market.empty:
+        if halal_only:
+            market = market[market["is_halal"]]
+        if excluded:  # surprise boxes change daily → never promised allergen-free
+            market = market[~market["is_surprise_box"] & market["allergens"].apply(lambda a: not (set(a) & excluded))]
+    now = almaty_now()
     items = []
-    for s in shops[:8]:
+    for s in shops:
+        if len(items) >= 8:
+            break
         offers = market[market["shop_id"] == s["id"]] if not market.empty else market
+        if (halal_only or excluded) and offers.empty:
+            continue
+        win = window_status(s["working_hours"], now)
         items.append(
             {
                 "shop": s["display_name"],
@@ -269,7 +350,14 @@ def find_nearest_deals(district_or_coords: str, max_km: int = 5) -> dict[str, An
                 "distance_km": float(s["distance_km"]),
                 "walk_minutes": int(s["walk_minutes"]),
                 "pickup_hours": s["working_hours"],
+                # open / soon / later / closed — in Almaty time; minutes left only while open
+                "pickup_status": win["state"] if win else "unknown",
+                "pickup_closes_in_min": (win["seconds_to_close"] // 60) if win and win["state"] == "open" else None,
+                "pickup_opens_in_min": (win["seconds_to_open"] // 60) if win and win["state"] != "open" else None,
                 "max_discount": int(s["max_discount"]),
+                "rating": float(s.get("rating") or 0.0),  # 1–5 from buyers' reviews, 0 = no reviews yet
+                "reviews_count": int(s.get("reviews_count") or 0),
+                "box_honesty": float(s.get("box_honesty") or 0.0),
                 # Cast pandas/numpy scalars to plain Python types: the SDK JSON-serializes tool results.
                 "offers": [
                     {
@@ -279,14 +367,19 @@ def find_nearest_deals(district_or_coords: str, max_km: int = 5) -> dict[str, An
                         "discount_percent": int(r["discount_percent"]),
                         "is_surprise_box": bool(r["is_surprise_box"]),
                         "left": int(r["current_stock"]),
+                        "halal": bool(r["is_halal"]),
+                        "allergens": [str(a) for a in r["allergens"]],
                     }
                     for _, r in offers.sort_values("discount_percent", ascending=False).head(4).iterrows()
                 ],
                 "route_url": s["route_url"],
             }
         )
-    res = {"location": label, "radius_km": radius, "count": len(items), "shops": items}
-    _record_tool_call("find_nearest_deals", {"district_or_coords": district_or_coords, "max_km": radius}, res)
+    res = {"location": label, "radius_km": radius, "count": len(items), "shops": items,
+           "almaty_time": now.strftime("%H:%M"),
+           "filters": {"halal_only": bool(halal_only), "exclude_allergens": sorted(excluded)}}
+    _record_tool_call("find_nearest_deals", {"district_or_coords": district_or_coords, "max_km": radius,
+                                             "halal_only": bool(halal_only), "exclude_allergens": sorted(excluded)}, res)
     return res
 
 
@@ -319,8 +412,36 @@ def suggest_recipes_for_products(product_names: list[str]) -> dict[str, Any]:
     Args:
         product_names: Список названий продуктов, например ['Круассан сливочный', 'Йогурт греческий 150г'].
     """
-    res = generate_recipes(product_names, api_key=_CONTEXT.get("api_key"))
+    res = generate_recipes(product_names, api_key=_CONTEXT.get("api_key"), lang=_CONTEXT.get("lang"))
     _record_tool_call("suggest_recipes_for_products", {"product_names": product_names}, res)
+    return res
+
+
+def get_demand_context() -> dict[str, Any]:
+    """Контекст спроса на 7 дней в Алматы: праздники Казахстана, Рамадан и время ифтара, погода и поправка к спросу по категориям заведения."""
+    shop_id = _current_shop_id()
+    if shop_id is None:
+        return _shop_only_error("get_demand_context", {})
+    forecast_df, _ = build_inventory_forecast_df(owner_id=shop_id)
+    cats = sorted(set(forecast_df["category"])) if not forecast_df.empty else []
+    days = []
+    for c in week_context():
+        effects = {}
+        for cat in cats:
+            f, _ = factor_for(cat, c["rules"])
+            if abs(f - 1) > 1e-9:
+                effects[cat] = f"{int(round((f - 1) * 100)):+d}%"
+        days.append({"date": c["date"], "weekday": c["weekday"], "holiday": c["holiday"], "ramadan": c["ramadan"],
+                     "iftar_time": c["iftar"], "weather": c["weather"], "rules": c["rules"],
+                     "demand_effect_by_category": effects})
+    today = almaty_now().date()
+    left = days_to_ramadan(today)
+    period = next_ramadan(today)
+    res = {"days": days, "days_to_ramadan": left,
+           "ramadan": {"start": period[0].isoformat(), "end": period[1].isoformat(),
+                       "first_iftar": sunset(period[0])} if period else None,
+           "note": "Даты Рамадана приблизительные; поправки — правила для праздников и погоды поверх ML-прогноза."}
+    _record_tool_call("get_demand_context", {}, res)
     return res
 
 
@@ -331,6 +452,7 @@ SHOP_TOOLS = [
     apply_smart_auto_discounts,
     get_waste_analytics,
     get_supplier_order_plan,
+    get_demand_context,
 ]
 BUYER_TOOLS = [find_nearest_deals, get_my_active_bookings, suggest_recipes_for_products]
 
@@ -341,6 +463,13 @@ BUYER_TOOLS = [find_nearest_deals, get_my_active_bookings, suggest_recipes_for_p
 def _resolve_api_key(api_key: str | None) -> str:
     load_dotenv(override=True)
     key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not key:
+        try:
+            import streamlit as st  # optional: Streamlit Cloud / .streamlit/secrets.toml
+
+            key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        except Exception:  # noqa: BLE001 — no secrets file or not running under Streamlit
+            key = ""
     return "" if key == "your_gemini_api_key_here" else key
 
 
@@ -370,14 +499,11 @@ def _should_try_next(exc: Exception, model: str) -> bool:
     )
 
 
-def _friendly_error(exc: Exception | None) -> str:
+def _friendly_error(exc: Exception | None, lang: str | None = None) -> str:
     err = str(exc or "")
     if "429" in err or "RESOURCE_EXHAUSTED" in err:
-        return (
-            "⏳ Превышен лимит запросов Gemini API (бесплатный тариф: несколько запросов в минуту). "
-            "Подождите минуту и повторите запрос."
-        )
-    return f"Ошибка при обращении к Gemini API (`{MODEL_NAME}`): {exc}"
+        return _msg("rate_limit", lang)
+    return _msg("api_error", lang, model=MODEL_NAME, exc=exc)
 
 
 _CATEGORY_HINTS = {
@@ -397,13 +523,13 @@ _CATEGORY_HINTS = {
 }
 
 
-def _offline_recipes(product_names: list[str]) -> str:
+def _offline_recipes(product_names: list[str], lang: str | None = None) -> str:
     """Simple template recipes used when Gemini is unavailable (keeps the demo working)."""
     names = [n for n in product_names if n] or ["продукты дня"]
     joined = ", ".join(names)
     kinds = {v for n in names for k, v in _CATEGORY_HINTS.items() if k in n.casefold()}
     recipes = [
-        f"### 🥗 Быстрый боул «Спасённый ужин» (15 мин)\n"
+        f"### Быстрый боул «Спасённый ужин» (15 мин)\n"
         f"**Из:** {joined}.\n"
         "1. Нарежьте всё, что можно есть свежим, крупными кусочками.\n"
         "2. Приготовьте заправку: 2 ст. л. оливкового масла, сок ½ лимона, соль, перец.\n"
@@ -411,51 +537,53 @@ def _offline_recipes(product_names: list[str]) -> str:
     ]
     if "выпечка" in kinds:
         recipes.append(
-            "### 🍞 Запеканка из вчерашней выпечки (25 мин)\n"
+            "### Запеканка из вчерашней выпечки (25 мин)\n"
             "1. Нарежьте выпечку кубиками, выложите в форму.\n"
             "2. Залейте смесью 2 яиц, 200 мл молока и щепотки корицы.\n"
             "3. Запекайте 20 минут при 180 °C — получится десерт на завтрак."
         )
     if "мясо" in kinds:
         recipes.append(
-            "### 🍳 Мясо по-домашнему на сковороде (20 мин)\n"
+            "### Мясо по-домашнему на сковороде (20 мин)\n"
             "1. Обжарьте мясо 3–4 минуты с каждой стороны на сильном огне.\n"
             "2. Добавьте лук, чеснок и любые овощи из набора, тушите 10 минут.\n"
             "3. Подавайте с рисом или лепёшкой."
         )
     if "молочка" in kinds:
         recipes.append(
-            "### 🥞 Сырники / оладьи на кефире (20 мин)\n"
+            "### Сырники / оладьи на кефире (20 мин)\n"
             "1. Смешайте 300 г творога или 250 мл кефира, 1 яйцо, 3 ст. л. муки и сахар по вкусу.\n"
             "2. Жарьте небольшими порциями по 2–3 минуты с каждой стороны.\n"
             "3. Подавайте со сметаной или мёдом."
         )
     if len(recipes) < 2:
         recipes.append(
-            "### 🍲 Суп-ассорти «Ничего не пропадёт» (30 мин)\n"
+            "### Суп-ассорти «Ничего не пропадёт» (30 мин)\n"
             "1. Обжарьте лук и морковь, добавьте нарезанные продукты из набора.\n"
             "2. Залейте 1,5 л воды или бульона, варите 20 минут.\n"
             "3. Посолите, добавьте зелень и специи."
         )
-    return "\n\n".join(recipes[:3]) + "\n\n*Офлайн-режим ИИ-Шефа: добавьте `GEMINI_API_KEY`, чтобы получать персональные рецепты.*"
+    return "\n\n".join(recipes[:3]) + "\n\n" + _msg("offline_note", lang)
 
 
-def generate_recipes(product_names: list[str], api_key: str | None = None) -> dict[str, Any]:
+def generate_recipes(product_names: list[str], api_key: str | None = None, lang: str | None = None) -> dict[str, Any]:
     """Generate 2–3 quick recipes from products with Gemini (falls back to templates)."""
+    lang = _lang(lang)
     clean = [str(n).strip() for n in (product_names or []) if str(n).strip()]
     if not clean:
-        return {"status": "error", "text": "Выберите хотя бы один продукт.", "source": None, "model": None}
+        return {"status": "error", "text": _msg("pick_product", lang), "source": None, "model": None}
 
     key = _resolve_api_key(api_key)
     if not key:
-        return {"status": "success", "text": _offline_recipes(clean), "source": "offline", "model": None}
+        return {"status": "success", "text": _offline_recipes(clean, lang), "source": "offline", "model": None}
 
     prompt = (
         "Ты — ИИ-Шеф сервиса спасения еды FoodSave AI в Алматы. "
         f"Придумай 2–3 быстрых домашних рецепта (до 30 минут), используя продукты: {', '.join(clean)}. "
         "Можно добавить базовые продукты из дома (соль, масло, яйца, крупы, специи). "
-        "Учитывай казахстанскую кухню, где уместно. Для каждого рецепта: заголовок Markdown (### с эмодзи), "
-        "время, ингредиенты списком и 3–5 шагов. В конце — один совет, как не выбрасывать остатки. Пиши по-русски."
+        "Учитывай казахстанскую кухню, где уместно. Для каждого рецепта: заголовок Markdown (###, без эмодзи), "
+        "время, ингредиенты списком и 3–5 шагов. В конце — один совет, как не выбрасывать остатки. "
+        + LANG_DIRECTIVES[lang]
     )
     client = _make_client(key)
     last_exc: Exception | None = None
@@ -474,7 +602,7 @@ def generate_recipes(product_names: list[str], api_key: str | None = None) -> di
             if _should_try_next(exc, model):
                 continue
             break
-    fallback = _offline_recipes(clean)
+    fallback = _offline_recipes(clean, lang)
     return {
         "status": "success",
         "text": fallback,
@@ -500,19 +628,21 @@ def run_agent_turn(
     api_key: str | None = None,
     user_id: int | None = None,
     role: str = ROLE_SHOP,
+    lang: str | None = None,
 ) -> dict[str, Any]:
-    """Execute one conversational turn with Gemini and automatic function calling."""
+    """Execute one conversational turn with Gemini and automatic function calling.
+
+    ``lang`` (ru / kk / en) is the interface language; the model is told to answer in it.
+    """
+    lang = _lang(lang)
     global _TOOL_TRACE
     _TOOL_TRACE = []
 
     resolved_key = _resolve_api_key(api_key)
-    _CONTEXT.update({"user_id": user_id, "role": role, "api_key": resolved_key})
+    _CONTEXT.update({"user_id": user_id, "role": role, "api_key": resolved_key, "lang": lang})
     if not resolved_key:
         return {
-            "reply": (
-                "⚠️ Не найден действительный `GEMINI_API_KEY`. Укажите ключ в файле `.env` "
-                f"или в боковой панели, чтобы активировать ИИ-агента на базе `{MODEL_NAME}`."
-            ),
+            "reply": _msg("missing_key", lang, model=MODEL_NAME),
             "tool_calls": [],
             "model_used": None,
             "error": "missing_api_key",
@@ -520,7 +650,8 @@ def run_agent_turn(
 
     is_buyer = role == ROLE_BUYER
     config = types.GenerateContentConfig(
-        system_instruction=BUYER_SYSTEM_INSTRUCTION if is_buyer else SHOP_SYSTEM_INSTRUCTION,
+        system_instruction=(BUYER_SYSTEM_INSTRUCTION if is_buyer else SHOP_SYSTEM_INSTRUCTION)
+        + "\n- " + LANG_DIRECTIVES[lang],
         tools=BUYER_TOOLS if is_buyer else SHOP_TOOLS,
         temperature=0.3 if is_buyer else 0.2,
     )
@@ -533,7 +664,7 @@ def run_agent_turn(
         try:
             chat = client.chats.create(model=candidate_model, config=config, history=history)
             response = chat.send_message(user_message)
-            reply_text = (response.text or "").strip() or "Запрос выполнен. Проверьте обновлённые данные."
+            reply_text = (response.text or "").strip() or _msg("done", lang)
             return {
                 "reply": reply_text,
                 "tool_calls": list(_TOOL_TRACE),
@@ -547,7 +678,7 @@ def run_agent_turn(
             break
 
     return {
-        "reply": _friendly_error(last_exc),
+        "reply": _friendly_error(last_exc, lang),
         "tool_calls": list(_TOOL_TRACE),
         "model_used": None,
         "error": str(last_exc),

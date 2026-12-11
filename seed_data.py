@@ -23,6 +23,10 @@ from datetime import date, datetime, timedelta
 
 import numpy as np
 
+import secrets
+
+from dietary import demo_or_inferred, format_allergens
+from eco_league import assign_district
 from database import (
     BOOKING_ACTIVE,
     BOOKING_COMPLETED,
@@ -34,8 +38,11 @@ from database import (
     SURPRISE_BOX_CATEGORY,
     Booking,
     Product,
+    ProductPhoto,
+    Review,
     SalesHistory,
     User,
+    WaitlistEntry,
     hash_password,
     init_db,
     is_database_empty,
@@ -193,8 +200,11 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
     rng = np.random.default_rng(seed)
     with session_scope() as session:
         if force:
+            session.query(Review).delete()
+            session.query(WaitlistEntry).delete()
             session.query(Booking).delete()
             session.query(SalesHistory).delete()
+            session.query(ProductPhoto).delete()
             session.query(Product).delete()
             session.query(User).delete()
             session.flush()
@@ -236,6 +246,7 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
                 longitude=shop_def["longitude"],
                 working_hours=shop_def["working_hours"],
                 phone=shop_def["phone"],
+                district=assign_district(shop_def["latitude"], shop_def["longitude"]),
                 is_verified=True,
             )
             session.add(shop)
@@ -245,6 +256,7 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
                 "products"
             ]:
                 is_box = category == SURPRISE_BOX_CATEGORY
+                allergens, halal = demo_or_inferred(name, desc, category)
                 product = Product(
                     owner_id=shop.id,
                     name=name,
@@ -257,6 +269,8 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
                     expiry_days_left=int(expiry),
                     is_surprise_box=is_box,
                     unit_weight_kg=float(weight),
+                    is_halal=halal,
+                    allergens=format_allergens(allergens),
                 )
                 session.add(product)
                 session.flush()
@@ -271,11 +285,16 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
             ("Сюрприз-бокс «Свежие продукты»", 1, BOOKING_COMPLETED, "7720", 2),
             ("Сюрприз-бокс «Ужин от шефа»", 1, BOOKING_ACTIVE, "4829", 0),
         ]
+        # Demo reviews of the picked-up orders: (rating, box honesty, text)
+        demo_reviews = {
+            "Круассан сливочный": (5, None, "Круассаны вечером как утренние, хрустящие. Выдали быстро по коду."),
+            "Сюрприз-бокс «Свежие продукты»": (4, 5, "В боксе овощи, зелень и йогурт — по стоимости честно, даже больше, чем ожидала."),
+        }
         eco_points = 0
         for name, qty, status, code, days_ago in demo_bookings:
             p = products_by_name[name]
             created = now - timedelta(days=days_ago, hours=2)
-            session.add(
+            booking = (
                 Booking(
                     buyer_id=buyer.id,
                     product_id=p.id,
@@ -289,13 +308,54 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
                     completed_at=created + timedelta(hours=3) if status == BOOKING_COMPLETED else None,
                 )
             )
+            session.add(booking)
+            if status == BOOKING_COMPLETED and name in demo_reviews:
+                session.flush()
+                rating, honesty, text = demo_reviews[name]
+                session.add(Review(booking_id=booking.id, buyer_id=buyer.id, shop_id=p.owner_id, product_name=name,
+                                   is_box=bool(p.is_surprise_box), rating=rating, honesty=honesty, text=text,
+                                   created_at=created + timedelta(hours=5)))
             if status == BOOKING_COMPLETED:
                 eco_points += ECO_POINTS_PER_ORDER + int(round(p.unit_weight_kg * qty * ECO_POINTS_PER_KG))
             else:
                 p.current_stock = max(0.0, p.current_stock - qty)
         buyer.eco_points = eco_points
+        _seed_league_activity(session, products_by_name, rng, now)
 
     return sum(len(s["products"]) for s in SHOPS)
+
+
+# Demo neighbours for the district eco-league: picked-up orders over the last ~75 days.
+# They cannot sign in (random password); only Айда and the demo venues are meant for logging in.
+LEAGUE_BUYERS = [("dana", "Дана", 28), ("arman", "Арман", 22), ("aliya", "Алия", 18), ("timur", "Тимур", 16),
+                 ("madina", "Мадина", 12), ("yerlan", "Ерлан", 10)]
+
+
+def _seed_league_activity(session, products_by_name: dict, rng, now: datetime) -> None:
+    products = list(products_by_name.values())
+    # Some venues are busier, so districts end up in a clear order.
+    weights = np.array([{"Медеуский": 3.0, "Алмалинский": 2.2, "Бостандыкский": 1.6, "Алатауский": 1.0}
+                        .get(assign_district(p.owner.latitude, p.owner.longitude), 1.0) for p in products])
+    weights = weights / weights.sum()
+    for username, name, orders in LEAGUE_BUYERS:
+        u = User(username=username, email=f"{username}@demo.foodsave.kz", password_hash=hash_password(secrets.token_hex(16)),
+                 role=ROLE_BUYER, organization_name=name, is_verified=True)
+        session.add(u)
+        session.flush()
+        points = 0
+        for _ in range(orders):
+            p = products[int(rng.choice(len(products), p=weights))]
+            qty = 1 if p.is_surprise_box else int(rng.integers(1, 4))
+            days_ago = int(rng.integers(0, 14)) if rng.random() < 0.45 else int(rng.integers(14, 75))  # busier lately
+            created = now - timedelta(days=days_ago, hours=int(rng.integers(2, 8)))
+            session.add(Booking(
+                buyer_id=u.id, product_id=p.id, shop_id=p.owner_id, quantity=qty,
+                total_price=round(p.unit_price * qty), original_total=round(p.original_price * qty),
+                pickup_code=f"{int(rng.integers(1000, 10000))}", status=BOOKING_COMPLETED,
+                created_at=created, completed_at=created + timedelta(hours=2),
+            ))
+            points += ECO_POINTS_PER_ORDER + int(round(p.unit_weight_kg * qty * ECO_POINTS_PER_KG))
+        u.eco_points = points
 
 
 def seed_if_empty() -> bool:
