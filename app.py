@@ -106,7 +106,11 @@ from forecast_context import days_to_ramadan, next_ramadan, overall_factor, suns
 from eco_league import (DISTRICTS, assign_district, buyer_contribution, greenest, league_table, month_bounds,
                         personal_challenges, rescues, season_bounds, season_challenge)
 from i18n import get_lang, language_picker, t, t_action, t_msg, tl
+from about import about_html
 from styles import (
+    mini_card,
+    role_skin,
+    stat_strip,
     AMBER,
     BLUE,
     PRIMARY,
@@ -147,7 +151,7 @@ st.set_page_config(
     page_title="FoodSave AI — Almaty Edition",
     page_icon=":material/eco:",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",  # open on desktop, collapsed on phones (buyers get the bottom tab bar)
 )
 inject_css()
 
@@ -351,6 +355,8 @@ def render_sidebar(user: dict | None) -> str | None:
     with st.sidebar:
         render_html(brand_html())
         language_picker()
+        st.button(t('О нас'), icon=":material/info:", key="nav_about", width="stretch", on_click=_open_about,
+                  type="primary" if st.session_state.get("about") else "secondary")
 
         if user:
             meta = ""
@@ -372,7 +378,8 @@ def render_sidebar(user: dict | None) -> str | None:
             nav_key = f"nav_{user['role']}"
             if st.session_state.get(nav_key) not in pages:
                 st.session_state[nav_key] = pages[0]
-            page = st.radio(t('Навигация'), pages, key=nav_key, label_visibility="collapsed", format_func=tl)
+            page = st.radio(t('Навигация'), pages, key=nav_key, label_visibility="collapsed", format_func=tl,
+                            on_change=_close_about)
 
             if user["role"] == ROLE_BUYER:
                 cart = st.session_state.get("cart", {})
@@ -392,7 +399,7 @@ def render_sidebar(user: dict | None) -> str | None:
                 width="stretch",
                 key="demo_shop_btn",
             )
-            st.button(t('Покупатель «Айда»'), on_click=demo_login, args=("aida",), width="stretch", key="demo_buyer_btn")
+            st.button(t('Покупатель «Диана»'), on_click=demo_login, args=("diana",), width="stretch", key="demo_buyer_btn")
             st.button(t('Фонд «Мейірім»'), on_click=demo_login, args=("meyirim",), width="stretch", key="demo_charity_btn")
             st.button(t('Администратор'), on_click=demo_login, args=("admin",), width="stretch", key="demo_admin_btn")
 
@@ -414,6 +421,56 @@ def render_sidebar(user: dict | None) -> str | None:
 
 
 # ======================================================================================
+# «О нас» (about.py): landing page for everyone, signed in or not
+# ======================================================================================
+def _open_about() -> None:
+    st.session_state.about = True
+
+
+def _close_about() -> None:
+    st.session_state.about = False
+
+
+def _about_action(act: str) -> None:
+    """Buttons inside the landing: «Найти бокс» / «Стать партнёром» lead to the matching app screen."""
+    st.session_state.about = False
+    role = (current_user() or {}).get("role")
+    if act == "find" and role == ROLE_BUYER:
+        st.session_state.nav_buyer = BUYER_PAGES[0]
+    elif act == "partner" and role is None:
+        st.session_state.reg_role = "Заведение-партнёр"
+    elif act == "partner" and role == ROLE_SHOP:
+        st.session_state.nav_shop = SHOP_PAGES[0]
+
+
+def about_metrics() -> dict[str, float]:
+    pm = get_platform_metrics()
+    users = list_users_df()
+    bookings = get_bookings_df()
+    done = bookings[bookings["status"] == BOOKING_COMPLETED] if not bookings.empty else bookings
+    return {
+        "kg": pm["rescued_kg"], "saved": pm["saved_kzt"], "co2": pm["co2_kg"], "partners": pm["shops"],
+        "participants": int((users["role"] != ROLE_ADMIN).sum()) if not users.empty else 0,
+        "boxes": int(done.loc[done["is_surprise_box"], "quantity"].sum()) if not done.empty else 0,
+    }
+
+
+def render_about(user: dict | None) -> None:
+
+    with st.container(key="fs-about-top"):
+        st.button(t('Назад'), icon=":material/arrow_back:", key="about_back", type="tertiary", on_click=_close_about)
+    # hidden targets for the landing's buttons (clicked from the iframe by the .st-key-about_* class)
+    with st.container(key="fs-about-actions"):
+        st.button("find", key="about_find", on_click=_about_action, args=("find",))
+        st.button("partner", key="about_partner", on_click=_about_action, args=("partner",))
+    from styles import photo_url
+    photos = [photo_url("Выпечка", "круассан"), photo_url("Готовые блюда", "салат"), photo_url("Овощи и фрукты"),
+              photo_url("", "", is_box=True)]  # stock placeholders (Unsplash) — replace with your own
+    # our own static template (no user input inside), so a same-origin iframe is safe here
+    st.iframe(about_html(get_lang(), user["role"] if user else None, about_metrics(), photos), height="content")
+
+
+# ======================================================================================
 # Auth screen
 # ======================================================================================
 def render_auth_screen() -> None:
@@ -423,6 +480,8 @@ def render_auth_screen() -> None:
         chips=[t('Партнёрам — меньше списаний'), t('Покупателям — скидки 30–70%'), t('1 кг еды ≈ 2.5 кг CO₂')],
         eyebrow=t('FoodSave AI · Алматы'),
     )
+    st.button(t('О нас — как работает FoodSave'), icon=":material/info:", key="auth_about", type="tertiary",
+              on_click=_open_about)
     mascot(t('Сәлем! Я Апорт — яблочко из Алматы. Помогу найти вкусное со скидкой и не дать еде пропасть. Самое интересное начинается <b>после 18:00</b>, когда заведения выставляют боксы.'))
     if err := st.session_state.pop("auth_error", None):
         st.error(err)
@@ -432,7 +491,7 @@ def render_auth_screen() -> None:
         tab_login, tab_register = st.tabs([t('Вход'), t('Регистрация')])
         with tab_login:
             with st.form("login_form"):
-                login = st.text_input(t('Логин или e-mail'), placeholder="aida")
+                login = st.text_input(t('Логин или e-mail'), placeholder="diana")
                 password = st.text_input(t('Пароль'), type="password")
                 if st.form_submit_button(t('Войти'), type="primary", width="stretch"):
                     user, error = authenticate_user(login, password)
@@ -506,7 +565,7 @@ def render_auth_screen() -> None:
         section(t('Демо-доступ в 1 клик'), t('Посмотрите платформу глазами каждой стороны'))
         demos = [
             ("", t('Партнёр'), t('FreshBakery Dostyk: запасы, ML-прогноз, Magic Box, выдача по коду'), "freshbakery"),
-            ("", t('Покупатель'), t('Айда: витрина скидок, карта Алматы, талоны брони, ИИ-Шеф'), "aida"),
+            ("", t('Покупатель'), t('Диана: витрина скидок, карта Алматы, талоны брони, ИИ-Шеф'), "diana"),
             ("", t('Фонд'), t('Столовая «Мейірім»: бесплатные остатки рядом, код получения, акты передачи'), "meyirim"),
             ("", t('Администратор'), t('Аналитика города, верификация заведений, отчёты CSV'), "admin"),
         ]
@@ -542,7 +601,7 @@ def render_chat(user: dict, state_key: str, greeting: str, quick_prompts: list[s
 
     top_l, top_r = st.columns([4, 1])
     top_l.caption(t('Модель: `{0}` · агент сам вызывает инструменты платформы', MODEL_NAME))
-    if top_r.button(t('Очистить чат'), key=f"{state_key}_clear", width="stretch"):
+    if top_r.button(t('Очистить чат'), key=f"{state_key}_clear", type="tertiary", icon=":material/delete_sweep:"):
         st.session_state[state_key] = messages[:1]
         st.rerun()
 
@@ -1827,7 +1886,27 @@ FILTER_DEFAULTS = {
     "f_sort": "Скидка ↓",
     "f_halal": False,
     "f_free": [],
+    "f_near": False,
+    "f_quick": [],
 }
+# Quick chips above the grid; they drive the older filter flags, which the filtering below reads.
+QUICK_FILTERS = ["Сюрприз-боксы", "Халал", "Скидка от 50%", "До 3 км"]
+NEAR_KM = 3.0
+
+
+EXPIRY_LABELS = {7: "Любой", 3: "До 3 дней", 1: "До завтра", 0: "Сегодня"}
+
+
+def _expiry_label(days: int) -> str:
+    return t(EXPIRY_LABELS.get(days, str(days)))
+
+
+def _sync_quick() -> None:
+    q = set(st.session_state.get("f_quick") or [])
+    st.session_state.f_only_boxes = "Сюрприз-боксы" in q
+    st.session_state.f_halal = "Халал" in q
+    st.session_state.f_min_disc = 50 if "Скидка от 50%" in q else 0
+    st.session_state.f_near = "До 3 км" in q
 
 
 def allergen_label(code: str) -> str:
@@ -1843,7 +1922,7 @@ def allergens_text(codes) -> str:
 
 def reset_filters() -> None:
     for k, v in FILTER_DEFAULTS.items():
-        st.session_state[k] = v
+        st.session_state[k] = list(v) if isinstance(v, list) else v
 
 
 def show_shop_offers(shop_name: str) -> None:
@@ -1866,8 +1945,7 @@ def booking_dialog(product_id: int, buyer_id: int) -> None:
         st.error(t('Этот товар уже разобрали.'))
         return
     p = rows.iloc[0].to_dict()
-    with st.container(border=True, key=f"pcard_dialog_{product_id}"):
-        render_html(product_card(p))
+    render_html(mini_card(p))
     rel = buyer_reliability(buyer_id)
     if rel["level"] != "reliable":
         st.warning(t('Надёжность {0}/100 · {1}. Лимит: {2} активн. брони, сюрприз-боксов — {3}.', rel["score"], t(rel["title"]),
@@ -1884,18 +1962,19 @@ def booking_dialog(product_id: int, buyer_id: int) -> None:
     if int(p.get("shop_reviews") or 0):
         with st.expander(t('Отзывы о заведении · {0}', f"{float(p['shop_rating']):.1f}")):
             _reviews_block(int(p["shop_id"]), limit=3)
-    if st.button(t('Подтвердить бронь'), type="primary", width="stretch"):
-        try:
-            booking = create_booking(buyer_id, product_id, int(qty))
-            st.session_state.last_bookings = [booking]
-            st.session_state.get("cart", {}).pop(product_id, None)
+    with st.container(key="fs-dialog-actions"):  # pinned to the bottom of the dialog on phones
+        if st.button(t('Подтвердить бронь · {0}', fmt_kzt(total)), type="primary", width="stretch", key="confirm_booking"):
+            try:
+                booking = create_booking(buyer_id, product_id, int(qty))
+                st.session_state.last_bookings = [booking]
+                st.session_state.get("cart", {}).pop(product_id, None)
+                st.rerun()
+            except ValueError as exc:
+                st.error(t_msg(str(exc)))
+        if st.button(t('Добавить в корзину'), width="stretch", key="add_to_cart_dialog"):
+            cart = st.session_state.setdefault("cart", {})
+            cart[product_id] = cart.get(product_id, 0) + int(qty)
             st.rerun()
-        except ValueError as exc:
-            st.error(t_msg(str(exc)))
-    if st.button(t('Добавить в корзину'), width="stretch"):
-        cart = st.session_state.setdefault("cart", {})
-        cart[product_id] = cart.get(product_id, 0) + int(qty)
-        st.rerun()
 
 
 
@@ -2015,15 +2094,23 @@ def buyer_alerts(user: dict) -> None:
 
 
 def buyer_marketplace(user: dict) -> None:
+    rescued = get_buyer_eco_stats(user["id"])["rescued_kg"]
     hero(
-        t('Вкусно, выгодно, без отходов'),
-        t('Уценённые продукты и сюрприз-боксы от заведений Алматы — забирайте вечером по коду.'),
+        t('Что спасём сегодня?'),
+        t('Остатки дня из заведений Алматы со скидкой до 70% — забирайте вечером по коду.'),
         "",
-        chips=[t('Magic Box от 1 800 ₸'), t('Выдача 18:00–22:00'), t('Эко-баллы за каждый заказ')],
+        chips=[t('Вы спасли {0} кг', fmt_num(rescued, 1)), t('Magic Box от 1 800 ₸'), t('Выдача 18:00–22:00')],
+        eyebrow=t('Сәлем, {0}!', user["display_name"]),
+        compact=True,
     )
     _render_new_tickets(user["id"])
     for k, v in FILTER_DEFAULTS.items():
         st.session_state.setdefault(k, v)
+    # Streamlit drops a widget's state when its page is not shown; rebuild the chips from the filter flags
+    # so a selected chip and the active filter never disagree after visiting another section.
+    st.session_state.f_quick = [q for q, on in zip(QUICK_FILTERS, (
+        st.session_state.f_only_boxes, st.session_state.f_halal, st.session_state.f_min_disc >= 50,
+        st.session_state.get("f_near", False))) if on]
 
     _waitlist_offers(user)
     market = get_marketplace_df(buyer_id=user["id"])
@@ -2070,22 +2157,26 @@ def buyer_marketplace(user: dict) -> None:
     if st.session_state.f_shop not in shop_names:
         st.session_state.f_shop = "Все заведения"
     st.session_state.f_cats = [c for c in st.session_state.f_cats if c in cats]
-    with st.container(border=True):
-        c1, c2, c3, c4 = st.columns([1.6, 1.6, 1.4, 1.1])
-        c1.text_input(t('Поиск'), key="f_search", placeholder=t('круассан, плов, молоко…'))
-        c2.multiselect(t('Категория'), cats, key="f_cats", placeholder=t('Все категории'), format_func=tl)
-        c3.selectbox(t('Заведение'), shop_names, key="f_shop", format_func=tl)
-        c4.selectbox(t('Сортировка'), ["Скидка ↓", "Цена ↑", "Срок годности ↑", "Ближе ко мне"], key="f_sort",
-                     format_func=tl)
-        c5, c6, c7, c8 = st.columns([1.6, 1.6, 1.4, 1.1], vertical_alignment="bottom")
-        c5.slider(t('Скидка от, %'), 0, 70, step=10, key="f_min_disc")
-        c6.slider(t('Срок годности до, дн.'), 0, 7, key="f_max_exp")
-        c7.toggle(t('Только сюрприз-боксы'), key="f_only_boxes")
-        c8.button(t('Сбросить'), on_click=reset_filters, width="stretch")
-        c9, c10 = st.columns([1.1, 4.6], vertical_alignment="center")
-        c9.toggle(t('Только халал'), key="f_halal")
-        c10.pills(t('Без аллергенов'), ALLERGEN_CODES, selection_mode="multi", key="f_free",
-                  format_func=allergen_label, label_visibility="collapsed")
+    # Toolbar: search, sort and a «Фильтры» panel; quick chips below. Everything else lives in the panel.
+    extra = sum([bool(st.session_state.f_cats), st.session_state.f_shop != "Все заведения",
+                 (st.session_state.f_max_exp if st.session_state.f_max_exp is not None else 7) < 7,
+                 bool(st.session_state.f_free)])
+    with st.container(key="fs-toolbar"):
+        st.text_input(t('Поиск'), key="f_search", placeholder=t('Найти: круассан, плов, молоко…'),
+                      label_visibility="collapsed", icon=":material/search:")
+        c1, c2 = st.columns([1.4, 1], vertical_alignment="center")
+        c1.selectbox(t('Сортировка'), ["Скидка ↓", "Цена ↑", "Срок годности ↑", "Ближе ко мне"], key="f_sort",
+                     format_func=tl, label_visibility="collapsed")
+        with c2.popover(t('Фильтры · {0}', extra) if extra else t('Фильтры'), icon=":material/tune:", width="stretch",
+                        key="f_panel"):
+            st.multiselect(t('Категория'), cats, key="f_cats", placeholder=t('Все категории'), format_func=tl)
+            st.selectbox(t('Заведение'), shop_names, key="f_shop", format_func=tl)
+            st.segmented_control(t('Срок годности'), [7, 3, 1, 0], key="f_max_exp", format_func=_expiry_label)
+            st.pills(t('Без аллергенов'), ALLERGEN_CODES, selection_mode="multi", key="f_free",
+                     format_func=allergen_label)
+            st.button(t('Сбросить фильтры'), on_click=reset_filters, width="stretch", key="f_reset")
+        st.pills(t('Быстрые фильтры'), QUICK_FILTERS, selection_mode="multi", key="f_quick", on_change=_sync_quick,
+                 format_func=tl, label_visibility="collapsed")
 
     df = market.copy()
     if not df.empty:
@@ -2097,12 +2188,14 @@ def buyer_marketplace(user: dict) -> None:
             df = df[df["category"].isin(st.session_state.f_cats)]
         if st.session_state.f_shop != "Все заведения":
             df = df[df["shop_name"] == st.session_state.f_shop]
-        df = df[(df["discount_percent"] >= st.session_state.f_min_disc)
-                & (df["expiry_days_left"] <= st.session_state.f_max_exp)]
+        max_exp = st.session_state.f_max_exp if st.session_state.f_max_exp is not None else 7  # chip deselected = any
+        df = df[(df["discount_percent"] >= st.session_state.f_min_disc) & (df["expiry_days_left"] <= max_exp)]
         if st.session_state.f_only_boxes:
             df = df[df["is_surprise_box"]]
         if st.session_state.f_halal:
             df = df[df["is_halal"]]
+        if st.session_state.get("f_near"):
+            df = df[df["distance_km"] <= NEAR_KM]
         if free := set(st.session_state.f_free or []):
             # A box's contents change daily, so it cannot be promised free of an allergen.
             df = df[~df["is_surprise_box"] & df["allergens"].apply(lambda a: not (set(a) & free))]
@@ -2115,7 +2208,7 @@ def buyer_marketplace(user: dict) -> None:
         col, asc = sort_map[st.session_state.f_sort]
         df = df.sort_values([col, "discount_percent"], ascending=[asc, False])
 
-    st.caption(t('Найдено предложений: **{0}** · расстояние от: {1}', len(df), t(loc['preset'])))
+    st.caption(t('**{0}** предложений · расстояние от: {1}', len(df), t(loc['preset'])))
     if st.session_state.f_free:
         st.caption(t('Сюрприз-боксы скрыты: их состав меняется каждый день. Аллергены указывает заведение — при сильной аллергии уточните на кассе.'))
     if df.empty:
@@ -2160,8 +2253,8 @@ def _last_call_banner(market) -> None:
 
 
 def buyer_last_call(user: dict) -> None:
-    section(t('Последний звонок'),
-            t('Заведения, где вечерняя выдача уже идёт или вот-вот начнётся. Таймер — до закрытия выдачи.'))
+    hero(t('Последний звонок'), t('Вечерняя выдача уже идёт или вот-вот начнётся. Таймер — до закрытия выдачи.'),
+         compact=True, eyebrow=t('Успейте забрать'))
     market = get_marketplace_df(buyer_id=user["id"])
     real_now = almaty_now()
     real_feed = build_feed(market, real_now)
@@ -2185,11 +2278,11 @@ def buyer_last_call(user: dict) -> None:
         if pd.notna(r["shop_lat"]) else 99.0, axis=1))
     open_now = feed[feed["lc_state"] == "open"]
     soon = feed[feed["lc_state"] == "soon"]
-    k1, k2, k3 = st.columns(3)
-    k1.metric(t('Выдача идёт'), t('{0} заведений', open_now["shop_id"].nunique()))
-    k2.metric(t('Последний звонок'), t('{0} предложений', int(open_now["lc_hot"].sum())),
-              help=t('Меньше {0} минут до закрытия выдачи', HOT_MINUTES))
-    k3.metric(t('Скоро откроется'), t('{0} заведений', soon["shop_id"].nunique()))
+    render_html(stat_strip([
+        (str(open_now["shop_id"].nunique()), t('заведений выдают сейчас'), "leaf"),
+        (str(int(open_now["lc_hot"].sum())), t('меньше {0} мин до закрытия', HOT_MINUTES), "apple"),
+        (str(soon["shop_id"].nunique()), t('скоро откроются'), "sky"),
+    ]))
 
     for title, part in ((t('Выдача идёт сейчас'), open_now), (t('Скоро откроется'), soon)):
         if part.empty:
@@ -2292,7 +2385,8 @@ def _my_waitlist(user: dict) -> None:
 
 
 def buyer_map(user: dict) -> None:
-    section(t('Ближайшие точки самовывоза'), t('Выберите район или введите координаты — покажем заведения со скидками рядом'))
+    hero(t('Рядом с вами'), t('Выберите район — покажем заведения со скидками, расстояние и маршрут.'),
+         compact=True, eyebrow=t('Карта Алматы'))
     loc = buyer_location()
     options = list(ALMATY_DISTRICTS) + [CUSTOM_COORDS]
     c1, c2 = st.columns([2, 1.2], vertical_alignment="bottom")
@@ -2319,18 +2413,18 @@ def buyer_map(user: dict) -> None:
             empty_state("sad", t('Рядом пока никого'), t('Увеличьте радиус или выберите другой район — партнёры есть по всему городу.'))
             if shops_all:
                 st.caption(t('Ближайшее: {0} — {1:.1f} км', shops_all[0]['display_name'], shops_all[0]['distance_km']))
-        with st.container(height=520, border=False):
-            for s in nearby:
+        for s in nearby:  # one card per venue: main action + a compact row of secondary actions
+            with st.container(key=f"shopcard_{s['id']}"):
                 render_html(shop_card(s))
-                st.button(t('Смотреть предложения ({0})', s['deals_count']), key=f"offers_{s['id']}",
+                st.button(t('Предложения ({0})', s['deals_count']), key=f"offers_{s['id']}", icon=":material/storefront:",
                           on_click=show_shop_offers, args=(s["display_name"],), width="stretch", type="primary")
-                if s.get("reviews_count") and st.button(t('Отзывы ({0})', s['reviews_count']), key=f"rev_{s['id']}",
-                                                        width="stretch"):
-                    shop_reviews_dialog(int(s["id"]), s["display_name"])
-                b2, b3 = st.columns(2)
-                b2.link_button(t('Маршрут Google'), s["route_url"], width="stretch")
-                b3.link_button(t('2ГИС'), s["two_gis_url"], width="stretch")
-                render_html("<div style='height:10px'></div>")
+                with st.container(key=f"shopacts_{s['id']}"):
+                    b1, b2, b3 = st.columns(3, gap="small")
+                    b1.link_button(t('Маршрут'), s["route_url"], icon=":material/directions:", width="stretch")
+                    b2.link_button(t('2ГИС'), s["two_gis_url"], icon=":material/map:", width="stretch")
+                    if s.get("reviews_count") and b3.button(t('Отзывы'), key=f"rev_{s['id']}", icon=":material/star:",
+                                                            width="stretch"):
+                        shop_reviews_dialog(int(s["id"]), s["display_name"])
 
 
 
@@ -2382,7 +2476,7 @@ def admin_reliability() -> None:
 
 
 def buyer_bookings(user: dict) -> None:
-    section(t('Мои бронирования'), t('Покажите код на кассе в часы вечерней выдачи'))
+    hero(t('Мои бронирования'), t('Покажите код на кассе в часы вечерней выдачи.'), compact=True, eyebrow=t('Ваши талоны'))
     st.session_state.pop("last_bookings", None)
     _my_waitlist(user)
     bookings = get_bookings_df(buyer_id=user["id"])
@@ -2450,6 +2544,15 @@ def buyer_eco(user: dict) -> None:
 
     hero(t('Эко-профиль · {0}', level_name), t('Каждый выкупленный заказ — минус отходы и выбросы для Алматы.'), "",
          chips=[t('{0} эко-баллов', points), t('{0} заказов выкуплено', stats['orders_completed'])])
+    # the profile is the phone entry point to the sections that are not in the bottom tab bar
+    with st.container(key="fs-quicklinks"):
+        q1, q2, q4, q3 = st.columns(4, gap="small")
+        q1.button(t('Эко-лиги'), icon=":material/emoji_events:", key="eco_to_leagues", width="stretch",
+                  on_click=_go_buyer, args=("Эко-лиги",))
+        q2.button(t('ИИ-Шеф'), icon=":material/restaurant:", key="eco_to_chef", width="stretch",
+                  on_click=_go_buyer, args=("ИИ-Шеф",))
+        q4.button(t('О нас'), icon=":material/info:", key="eco_to_about", width="stretch", on_click=_open_about)
+        q3.button(t('Выйти'), icon=":material/logout:", key="eco_logout", width="stretch", on_click=logout)
     kpi_row(
         [
             ("", t('Спасено еды'), t('{0} кг', fmt_num(stats['rescued_kg'], 1)), t('выкупленные заказы'), "success"),
@@ -2587,7 +2690,7 @@ def buyer_leagues(user: dict) -> None:
          t('Районы соревнуются, кто спасёт больше еды. Каждый выкупленный заказ приносит очки району, где находится заведение.'),
          "", chips=[t('Самый зелёный район за {0}: {1}', t(prev_month), tl(champion)) if champion
                     else t('Первый чемпион определится в конце месяца'),
-                    t('1 кг еды ≈ 2.5 кг CO₂')])
+                    t('1 кг еды ≈ 2.5 кг CO₂')], compact=True)
 
     period = st.segmented_control(t('Период'), ["Этот месяц", "Прошлый месяц", "Сезон"], default="Этот месяц",
                                   key="lg_period", format_func=tl) or "Этот месяц"
@@ -2599,12 +2702,14 @@ def buyer_leagues(user: dict) -> None:
         table = league_table(events, month_start, month_end, shops)
     contribution = buyer_contribution(events, user["id"], month_start, month_end)
     leader = greenest(table)
-    k1, k2, k3, k4 = st.columns([1.5, 1, 1, 0.8])
-    k1.metric(t('Лидер'), tl(leader) if leader else "—")
-    k2.metric(t('Спасено городом'), t('{0} кг', fmt_num(table["kg"].sum(), 1)))
-    k3.metric(t('CO₂ предотвращено'), t('{0} кг', fmt_num(table["co2"].sum(), 1)))
-    k4.metric(t('Участников'), int(events[(events["completed_at"] >= month_start)]["buyer_id"].nunique())
-              if period == "Этот месяц" else int(table["buyers"].sum()))
+    participants = (int(events[(events["completed_at"] >= month_start)]["buyer_id"].nunique())
+                    if period == "Этот месяц" else int(table["buyers"].sum()))
+    render_html(stat_strip([
+        (tl(leader) if leader else "—", t('лидер'), "leaf"),
+        (t('{0} кг', fmt_num(table["kg"].sum(), 1)), t('спасено городом'), "ink"),
+        (t('{0} кг', fmt_num(table["co2"].sum(), 1)), t('CO₂ предотвращено'), "sky"),
+        (str(participants), t('участников'), "ink"),
+    ]))
 
     c1, c2 = st.columns([1.25, 1], gap="large")
     with c1:
@@ -2647,7 +2752,8 @@ def buyer_leagues(user: dict) -> None:
 
 
 def buyer_chef(user: dict) -> None:
-    section(t('ИИ-Шеф'), t('Рецепты из того, что вы забронировали или положили в корзину — ничего не пропадёт'))
+    hero(t('Что приготовим?'), t('Рецепты из того, что вы забронировали или положили в корзину — ничего не пропадёт.'),
+         compact=True, eyebrow=t('ИИ-Шеф'))
     market = get_marketplace_df(buyer_id=user["id"])
     active = get_bookings_df(buyer_id=user["id"], status=BOOKING_ACTIVE)
     cart = st.session_state.get("cart", {})
@@ -2656,11 +2762,11 @@ def buyer_chef(user: dict) -> None:
     options = sorted(set(from_bookings + from_cart + (market["name"].tolist() if not market.empty else [])))
     default = list(dict.fromkeys(from_bookings + from_cart))
 
-    c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
-    picked = c1.multiselect(t('Продукты для рецептов'), options, default=default, key="chef_products",
+    # fields first, then the action — the natural order on a phone
+    picked = st.multiselect(t('Продукты для рецептов'), options, default=default, key="chef_products",
                             placeholder=t('Выберите продукты'))
     extra = st.text_input(t('Что ещё есть дома? (необязательно)'), placeholder=t('яйца, рис, сметана'), key="chef_extra")
-    if c2.button(t('Придумать рецепты'), type="primary", width="stretch", disabled=not picked):
+    if st.button(t('Придумать рецепты'), type="primary", width="stretch", disabled=not picked, icon=":material/restaurant:"):
         items = picked + [x.strip() for x in extra.split(",") if x.strip()]
         with loading("lines", 5, t('ИИ-Шеф колдует над рецептами…')):
             st.session_state.chef_result = generate_recipes(items, api_key=get_api_key(), lang=get_lang())
@@ -2674,7 +2780,7 @@ def buyer_chef(user: dict) -> None:
             st.caption(t('Источник: {0}', src))
             st.markdown(res["text"])
     else:
-        empty_state("hint", t('Что приготовим?'), t('Отметьте продукты и нажмите «Придумать рецепты» — ничего не пропадёт.'))
+        empty_state("hint", t('Начнём с продуктов'), t('Отметьте продукты и нажмите «Придумать рецепты» — ничего не пропадёт.'))
 
     with st.expander(t('Чат с ИИ-Шефом: найти скидки рядом и спросить совет')):
         render_chat(
@@ -2684,6 +2790,31 @@ def buyer_chef(user: dict) -> None:
             [t('Где скидки рядом с Арбатом в 3 км?'), t('Что приготовить из моих броней?')],
             t('Например: сюрприз-боксы возле КазНУ'),
         )
+
+
+# Bottom tab bar on phones (< 768 px): five main sections; Эко-лиги and ИИ-Шеф open from the profile.
+BUYER_TABS = [
+    ("Витрина скидок", ":material/storefront:", "Витрина"),
+    ("Последний звонок", ":material/timer:", "Звонок"),
+    ("Карта и точки рядом", ":material/map:", "Карта"),
+    ("Мои бронирования", ":material/confirmation_number:", "Брони"),
+    ("Эко-профиль", ":material/person:", "Профиль"),
+]
+
+
+def _go_buyer(target: str) -> None:
+    st.session_state.nav_buyer = target
+
+
+def buyer_tabbar(page: str) -> None:
+    """Fixed bottom navigation for buyers on phones (hidden on wider screens by CSS)."""
+    targets = [p for p, _, _ in BUYER_TABS]
+    active = page if page in targets else "Эко-профиль"
+    with st.container(key="fs-tabbar"):
+        cols = st.columns(len(BUYER_TABS), gap="small")
+        for col, (target, icon, label) in zip(cols, BUYER_TABS):
+            col.button(t(label), icon=icon, key=f"tab_{targets.index(target)}", width="stretch",
+                       type="primary" if target == active else "secondary", on_click=_go_buyer, args=(target,))
 
 
 def render_buyer(user: dict, page: str) -> None:
@@ -2696,6 +2827,7 @@ def render_buyer(user: dict, page: str) -> None:
         "Эко-профиль": buyer_eco,
         "Эко-лиги": buyer_leagues,
     }.get(page, buyer_chef)(user)
+    buyer_tabbar(page)
 
 
 # ======================================================================================
@@ -3212,6 +3344,9 @@ def main() -> None:
 
     user = current_user()
     page = render_sidebar(user)
+    if st.session_state.get("about"):
+        render_about(user)
+        return
     if st.query_params.get("partner"):
         public_partner_page(user)
         return
@@ -3220,6 +3355,7 @@ def main() -> None:
         return
     process_no_shows()  # close bookings nobody collected before the pickup window ended
     process_donations()  # expire stale offers; auto-offer leftovers of venues whose pickup window closed
+    role_skin(user["role"])  # partner / charity / admin: calm, denser skin (design-system pages/partner-admin.md)
     if user["role"] == ROLE_CHARITY:
         render_charity(user, page)
         return

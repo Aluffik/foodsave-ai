@@ -416,6 +416,21 @@ def _m009_booking_reliability(conn) -> None:
                  {"ts": datetime.now(), "r": ROLE_BUYER})
 
 
+def _m010_rename_demo_buyer(conn) -> None:
+    """Demo buyer «Айда» → «Диана» (login diana / diana123). Only the untouched demo account is renamed:
+    login aida with e-mail aida@foodsave.kz and the demo password; real accounts are left alone."""
+    row = conn.execute(text("SELECT id, password_hash, organization_name FROM users WHERE username = 'aida' "
+                            "AND email = 'aida@foodsave.kz' AND role = :r"), {"r": ROLE_BUYER}).fetchone()
+    taken = conn.execute(text("SELECT 1 FROM users WHERE lower(username) = 'diana' OR email = 'diana@foodsave.kz'")).fetchone()
+    if not row or taken:
+        return
+    uid, pwd_hash, org = row
+    values = {"id": uid, "org": "Диана" if org in (None, "Айда") else org,
+              "pwd": hash_password("diana123") if verify_password("aida123", pwd_hash) else pwd_hash}
+    conn.execute(text("UPDATE users SET username = 'diana', email = 'diana@foodsave.kz', organization_name = :org, "
+                      "password_hash = :pwd WHERE id = :id"), values)
+
+
 MIGRATIONS: list[tuple[str, Any]] = [
     ("001_product_dietary_columns", _m001_product_dietary_columns),
     ("002_backfill_dietary_tags", _m002_backfill_dietary_tags),
@@ -426,6 +441,7 @@ MIGRATIONS: list[tuple[str, Any]] = [
     ("007_donations", _m007_donations),
     ("008_fraud_reviews", _m008_fraud_reviews),
     ("009_booking_reliability", _m009_booking_reliability),
+    ("010_rename_demo_buyer", _m010_rename_demo_buyer),
 ]
 
 

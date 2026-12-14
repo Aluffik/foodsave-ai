@@ -1,6 +1,6 @@
 """Demo dataset for FoodSave AI — Almaty Edition.
 
-Creates 1 admin, 1 buyer («Айда») and 5 partner venues in different districts of Almaty
+Creates 1 admin, 1 buyer («Диана») and 5 partner venues in different districts of Almaty
 with real coordinates, evening pickup hours, products priced in tenge (₸), 90 days of
 sales history and a few demo bookings.
 
@@ -9,7 +9,7 @@ Demo accounts (passwords are for the local demo database only):
 | Role   | Login         | Password  |
 |--------|---------------|-----------|
 | admin  | admin         | admin123  |
-| buyer  | aida          | aida123   |
+| buyer  | diana         | diana123  |
 | shop   | freshbakery   | shop123   |
 | shop   | greenmarket   | shop123   |
 | shop   | ecobistro     | shop123   |
@@ -62,10 +62,10 @@ from database import (
 
 DEMO_ADMIN = {"username": "admin", "email": "admin@foodsave.kz", "password": "admin123"}
 DEMO_BUYER = {
-    "username": "aida",
-    "email": "aida@foodsave.kz",
-    "password": "aida123",
-    "organization_name": "Айда",
+    "username": "diana",
+    "email": "diana@foodsave.kz",
+    "password": "diana123",
+    "organization_name": "Диана",
     "phone": "+7 701 555 16 02",
 }
 DEMO_SHOP_PASSWORD = "shop123"
@@ -304,7 +304,7 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
                 if not is_box:
                     _generate_history(session, product, float(base), float(waste_prob), days, rng)
 
-        # Demo bookings for Айда: two picked up earlier, one active for tonight.
+        # Demo bookings for Диана: two picked up earlier, one active for tonight.
         now = datetime.now()
         demo_bookings = [
             ("Круассан сливочный", 3, BOOKING_COMPLETED, "3184", 6),
@@ -359,7 +359,7 @@ def seed_database(days: int = 90, force: bool = False, seed: int = 42) -> int:
 
 
 # Demo neighbours for the district eco-league: picked-up orders over the last ~75 days.
-# They cannot sign in (random password); only Айда and the demo venues are meant for logging in.
+# They cannot sign in (random password); only Диана and the demo venues are meant for logging in.
 LEAGUE_BUYERS = [("dana", "Дана", 28), ("arman", "Арман", 22), ("aliya", "Алия", 18), ("timur", "Тимур", 16),
                  ("madina", "Мадина", 12), ("yerlan", "Ерлан", 10)]
 

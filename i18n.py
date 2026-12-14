@@ -67,7 +67,7 @@ def missing_translations() -> list[str]:
 # makes Streamlit push it to the frontend again with the new label.
 REFRESH_KEYS = (
     "nav_shop", "nav_buyer", "nav_admin", "nav_charity",                      # sidebar navigation (radio)
-    "f_shop", "f_sort", "f_cats", "f_free",                     # marketplace filters
+    "f_shop", "f_sort", "f_cats", "f_free", "f_quick", "f_max_exp",                     # marketplace filters
     "reg_role", "reg_district", "profile_district",             # sign-up / venue profile
     "inv_risk", "bk_status", "adm_role", "adm_bk", "vision_src", "lg_period", "heat_period", "heat_layer",  # segmented controls
 )
