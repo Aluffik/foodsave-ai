@@ -1,16 +1,33 @@
+# FoodSave AI design tokens for native Streamlit widgets — soft & rounded look (direction C «Алатау»).
+# The same values live as CSS variables in styles.py (TOKENS) — change both together.
+# Source of truth: design-system/foodsave-ai/MASTER.md
+
 [theme]
-base = "light"
-primaryColor = "#1B4332"
-backgroundColor = "#F7F6F2"
-secondaryBackgroundColor = "#FFFFFF"
-textColor = "#18181B"
-font = "sans serif"
-borderColor = "#E4E4E7"
+font = "Onest:https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&display=swap"
+headingFont = "Nunito:https://fonts.googleapis.com/css2?family=Nunito:wght@700;800;900&display=swap"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&display=swap"
+baseRadius = "18px"
 showWidgetBorder = true
-baseRadius = "8px"
+
+[theme.light]
+primaryColor = "#2E7D32"
+backgroundColor = "#FBF5EA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1E1A16"
+borderColor = "#CDBDA3"
+linkColor = "#2F5D8A"
+
+[theme.dark]
+primaryColor = "#7FCB84"
+backgroundColor = "#14100D"
+secondaryBackgroundColor = "#211B17"
+textColor = "#F4EDE4"
+borderColor = "#54473C"
+linkColor = "#93BBE4"
 
 [client]
-toolbarMode = "minimal"
+# "viewer" keeps the ⋮ menu (Settings → Theme: light / dark / system) without developer items.
+toolbarMode = "viewer"
 
 [browser]
 gatherUsageStats = false
