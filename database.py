@@ -90,7 +90,7 @@ _IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if _IS_SQLITE else {},
+    connect_args={"check_same_thread": False} if _IS_SQLITE else {"prepare_threshold": None},
     pool_pre_ping=True,
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
