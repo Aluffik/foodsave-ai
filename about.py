@@ -27,10 +27,10 @@ CONTACTS: dict[str, str] = {
     "phone": "",      # e.g. +7 7xx xxx xx xx
 }
 TEAM: list[dict[str, str]] = [  # name / photo URL are filled in later; role keys are translated below
-    {"name": "", "photo": "", "role": "founder"},
-    {"name": "", "photo": "", "role": "product"},
-    {"name": "", "photo": "", "role": "tech"},
-    {"name": "", "photo": "", "role": "partners"},
+    {"name": "Амиров Руслан", "photo": "", "role": "founder"},
+    {"name": "Билалова Аделя", "photo": "", "role": "product"},
+    {"name": "Серик Абылай", "photo": "", "role": "tech"},
+    {"name": "Жансеитова Амира", "photo": "", "role": "partners"},
 ]
 # Verified global facts: UNEP Food Waste Index Report 2024 (data year 2022).
 GLOBAL_FACTS = [
@@ -41,8 +41,16 @@ GLOBAL_FACTS = [
 FACT_SOURCE_URL = "https://www.unep.org/resources/publication/food-waste-index-report-2024"
 # Kazakhstan / Almaty: no verified figure yet — keep the placeholder until a source is added.
 LOCAL_FACTS = [
-    {"value": "", "source": "", "key": "kz"},
-    {"value": "", "source": "", "key": "almaty"},
+{
+        "value": "157.7 тыс.",
+        "source": "EnergyProm (по данным статистики за 2025 г. — собранные пищевые отходы)",
+        "key": "kz",
+    },
+    {
+        "value": "47.5%",
+        "source": "Inform.kz / данные по морфологии отходов Алматы (2024–2025 гг.)",
+        "key": "almaty",
+    },
 ]
 
 # ----------------------------------------------------------------------------------------------
